@@ -178,7 +178,13 @@ def pull(cfg_raw, root, days=DEFAULT_DAYS, samples=("latest", "daily"), profile=
             except subprocess.CalledProcessError as e:
                 if e.returncode == 1 and not (e.stderr or "").strip():      # `aws s3 ls` on an empty prefix
                     continue
-                raise SystemExit(f"aws s3 ls failed for {name}: {(e.stderr or '').strip() or e}")
+                err = (e.stderr or "").strip() or str(e)
+                hint = ""
+                if re.search(r"AccessDenied|ExpiredToken|InvalidClientTokenId|Unable to locate credentials|SSO", err, re.I):
+                    hint = ("\n  The AWS CLI identity in use cannot read the bucket. Check it with `aws sts get-caller-identity`; "
+                            "if the session expired, `aws sso login --profile <profile>`; if it is the wrong profile, re-run "
+                            "with --profile <profile> (or set AWS_PROFILE).")
+                raise SystemExit(f"aws s3 ls failed for {name}: {err}{hint}")
         keys = {s: k for s, k in listing if stamp(s) > start}
         found[name] = sorted(keys)
         chosen = select(list(keys), samples)
