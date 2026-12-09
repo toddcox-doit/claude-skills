@@ -107,7 +107,7 @@ class RunPlanPin(unittest.TestCase):
             self.assertIn(f"HPA confirmed pinned: {HPA_NS}", r.stdout)
             self.assertIn("version v2 -> v3", r.stdout)
             out = tmp / "reports" / "v3"
-            self.assertTrue(list(out.glob("*-change-log-vs-previous-*-v3.md")))
+            self.assertTrue(list(out.glob("md/*-change-log-vs-previous-*-v3.md")))
             plan = json.loads(next(out.glob("**/*-optimization-plan-*-v3.json")).read_text())
             self.assertNotIn("hpa_automation", {a["key"] for a in plan["actions"]})   # pinned: no HPA automation needed
             self.assertTrue(list((tmp / "reports" / "v2").glob("*")))           # the old version is untouched
@@ -260,7 +260,7 @@ class TenantFolder(unittest.TestCase):
     def test_run_plan_from_another_folder_without_config(self):
         r = subprocess.run([sys.executable, str(self.copy / "run_plan.py")], cwd=self.tmp, capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertTrue(list((self.t / "reports" / "v2").glob("*-optimization-plan-*-v2.md")))
+        self.assertTrue(list((self.t / "reports" / "v2").glob("md/*-optimization-plan-*-v2.md")))
 
     def test_installed_skill_without_config_says_which_copy_to_use(self):
         r = subprocess.run([sys.executable, str(RUN_PLAN)], cwd=self.tmp, capture_output=True, text=True)

@@ -76,7 +76,8 @@ class Helper:
         return (self.root / self.raw()["out_dir"]).resolve().parent
 
     def pages(self):
-        return sorted((self.root / self.raw()["out_dir"]).glob(f"*{KICKOFF}*.html"))
+        # html/ in the subfolder layout; loose at the top in versions rendered before it.
+        return sorted((self.root / self.raw()["out_dir"]).rglob(f"*{KICKOFF}*.html"))
 
     def url_for(self, p):
         return "/" + p.resolve().relative_to(self.reports()).as_posix()

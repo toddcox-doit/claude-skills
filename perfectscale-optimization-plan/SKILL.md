@@ -212,8 +212,9 @@ snapshot, so that box stays a question.
 python3 .../run_plan.py --config config/acme.tenant.json          # add --serial to debug
 ```
 
-Outputs land in `out_dir` as `<customer>-<stem>-<date>-<tag>.<ext>`. Existing
-outputs for a version tag are never replaced: bump `version_tag` **and**
+Outputs land in `out_dir`, in `html/`, `md/`, `office/` and `data/`
+subfolders, as `<customer>-<stem>-<date>-<tag>.<ext>`. Existing outputs for a
+version tag (in any subfolder) are never replaced: bump `version_tag` **and**
 `out_dir` for each new version, or pass `--overwrite` to re-render in place.
 
 ### 5. Re-run later, and diff
@@ -313,9 +314,23 @@ filesystem paths or internal service names.
 
 Step 3 writes all of this. None of it needs a second command:
 
+Each version folder holds one subfolder per kind of file, and nothing loose:
+
+```
+reports/v5.9/
+  html/    optimization plan, executive summary, one POV kickoff page per cluster
+  md/      optimization plan, per-cluster findings, change log
+  office/  executive summary .docx, plan .xlsx (and the .csv fallback)
+  data/    plan JSON - machine input for the summary, the change log and verify
+```
+
+Version folders rendered before this layout stay flat and keep working: the
+kickoff launcher and the overwrite guard look in both places, and an
+`--overwrite` re-render moves that version's files into the subfolders.
+
 | Artifact | Formats |
 |---|---|
-| Optimization plan | `.md`, `.html`, `.xlsx` - the plan JSON (read by the executive summary, the change log and verify) sits in `data/`; a `.csv` is written only when `openpyxl` is missing |
+| Optimization plan | `.md`, `.html`, `.xlsx` - plus the plan JSON in `data/`; a `.csv` is written only when `openpyxl` is missing |
 | Per-cluster findings | `.md`, one per cluster |
 | **Executive summary** (one page) | **`.docx` and `.html`** |
 | **POV automation kickoff** | **`.html`, one per cluster** (plus a `POV kickoff` sheet in the `.xlsx`) |

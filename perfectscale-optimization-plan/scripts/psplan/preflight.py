@@ -85,8 +85,8 @@ def check(cfg, max_age_hours=24, network=True):
         elig = "unconfirmed for some clusters - automation actions stay at medium confidence"
     add(OK if "unconfirmed" not in elig else WARN, "automation status", elig)
 
-    outd = cfg.out()
-    existing = sorted(outd.glob(f"*-{cfg['version_tag']}.*")) if outd.exists() else []
+    from .render import existing_outputs   # lazy: render is heavy and --check needs it only here
+    existing = existing_outputs(cfg)
     add(WARN if existing else OK, "output folder",
         f"{len(existing)} '{cfg['version_tag']}' files already in {cfg['out_dir']} - pass --overwrite or bump version_tag"
         if existing else f"{cfg['out_dir']} is clear for '{cfg['version_tag']}'")

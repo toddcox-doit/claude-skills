@@ -15,11 +15,14 @@ programs, which is the point.
 
 | Artifact | Formats | Audience |
 |---|---|---|
-| Optimization plan | `.md`, `.html`, `.xlsx` (plan JSON in `data/` for the tools; `.csv` only if `openpyxl` is missing) | the customer's platform / FinOps team |
+| Optimization plan | `.md`, `.html`, `.xlsx` (plan JSON for the tools; `.csv` only if `openpyxl` is missing) | the customer's platform / FinOps team |
 | Executive summary, one page (plus a savings goal check on page 2 when `savings_goal` is set) | `.docx`, `.html` | a decision-maker |
 | Per-cluster findings | `.md`, one per cluster | the engineers who do the work |
 | POV automation kickoff | `.html`, one per cluster | the POV working session: scope automation, then generate its CRDs |
 | Change log against the previous run | `.md` | you, when re-running later |
+
+Each version folder sorts them into `html/`, `md/`, `office/` (`.docx`, `.xlsx`)
+and `data/` (the plan JSON), with nothing loose at the top.
 
 The HTML files are self-contained — no external assets, no server. Email them
 and they open in any browser. The plan's HTML carries a live adoption-rate control

@@ -56,7 +56,7 @@ def main():
         if not Collector(cfg, **kw).run():
             print("collection incomplete - re-run with --collect to resume", file=sys.stderr)
             return 2
-    existing = sorted(cfg.out().glob(f"*-{cfg['version_tag']}.*"))
+    existing = render.existing_outputs(cfg)
     if existing and not a.overwrite:
         print(f"refusing to overwrite {len(existing)} existing '{cfg['version_tag']}' outputs in {cfg['out_dir']}. Bump version_tag/out_dir in the config, or pass --overwrite.", file=sys.stderr)
         return 3
@@ -67,7 +67,7 @@ def main():
     S = Plan(cfg, facts, trends).build()
     files = render.write_all(cfg, S, facts)
     if cfg["previous_plan"] and cfg.path("previous_plan").exists():
-        p = cfg.out() / render.fname(cfg, "change-log-vs-previous", "md")
+        p = render.out_path(cfg, "change-log-vs-previous", "md")
         p.write_text(diffplans.diff(cfg.path("previous_plan"), [f for f in files if f.suffix == ".json"][0]))
         files.append(p)
     for f in files:

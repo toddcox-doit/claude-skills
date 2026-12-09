@@ -1,5 +1,5 @@
-"""Plan output layout and reading aids: the JSON lives in data/ and the CSV is a no-openpyxl
-fallback, every section opens collapsed, the Actions table filters (opening on Phase 1), and the
+"""Plan output layout and reading aids: every output sits in its subfolder (html/, md/, office/,
+data/), the CSV is a no-openpyxl fallback, every section opens collapsed, the Actions table filters (opening on Phase 1), and the
 bin-packing automation action that lets the node autoscaler turn smaller pods into fewer nodes."""
 import re
 import shutil
@@ -45,6 +45,52 @@ class T(unittest.TestCase):
             self.skipTest("openpyxl missing: the CSV is the fallback")
         self.assertFalse([p for p in self.files if p.suffix == ".csv"])
         self.assertTrue([p for p in self.files if p.suffix == ".xlsx"])
+
+    def test_every_output_sits_in_its_subfolder(self):
+        out = self.cfg.out()
+        self.assertFalse([p for p in out.iterdir() if p.is_file()])        # nothing loose at the top
+        for p in self.files:
+            self.assertEqual(p.parent.parent, out, p)
+            self.assertEqual(p.parent.name, render.SUBDIR[p.suffix.lstrip(".")], p.name)
+        kinds = {p.parent.name for p in self.files}
+        self.assertTrue({"html", "md", "data"} <= kinds)
+        self.assertTrue(any(p.name.endswith(".html") and "pov-automation-kickoff" in p.name and p.parent.name == "html"
+                            for p in self.files))
+
+    def test_overwrite_guard_sees_the_subfolders(self):
+        found = render.existing_outputs(self.cfg)
+        self.assertEqual(sorted(found), sorted(p for p in self.files if p.exists()))
+        from psplan import preflight
+        row = next(r for r in preflight.check(self.cfg, network=False) if r[1] == "output folder")
+        self.assertEqual(row[0], "WARN")
+        self.assertIn(f"{len(found)} '", row[2])
+
+    def test_a_loose_copy_from_the_flat_layout_is_replaced(self):
+        out = self.cfg.out()
+        stem_name = render.fname(self.cfg, "optimization-plan", "md")
+        (out / stem_name).write_text("old flat layout")
+        p = render.out_path(self.cfg, "optimization-plan", "md")
+        self.assertEqual(p, out / "md" / stem_name)
+        self.assertFalse((out / stem_name).exists())
+        other = out / "notes-from-the-se.md"                               # never touches anything else
+        other.write_text("keep")
+        render.out_path(self.cfg, "optimization-plan", "md")
+        self.assertTrue(other.exists())
+        other.unlink()
+
+    def test_kickoff_launcher_finds_pages_in_html_and_in_older_flat_folders(self):
+        import kickoff
+        h = kickoff.Helper.__new__(kickoff.Helper)
+        h.root = self.tmp
+        h.raw = lambda: {"out_dir": str(self.cfg.out())}
+        pages = h.pages()
+        self.assertTrue(pages)
+        self.assertTrue(all(p.parent.name == "html" for p in pages))
+        flat = self.tmp / "flat"
+        flat.mkdir(exist_ok=True)
+        (flat / "acme-prod-pov-automation-kickoff-2026-10-15-v1.html").write_text("<html></html>")
+        h.raw = lambda: {"out_dir": str(flat)}
+        self.assertEqual(len(h.pages()), 1)
 
     # ---- 2. collapsed
     def test_every_section_starts_collapsed(self):

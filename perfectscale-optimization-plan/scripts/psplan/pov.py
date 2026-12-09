@@ -1183,8 +1183,12 @@ def _hpa_section(f, pv, namespaces):
     return "".join(P)
 
 
+def pov_stem(f):
+    return f"{f['name']}-pov-automation-kickoff"
+
+
 def pov_fname(cfg, f):
-    return fname(cfg, f"{f['name']}-pov-automation-kickoff", "html")
+    return fname(cfg, pov_stem(f), "html")
 
 
 POV_COLS = ["cluster", "rank", "wave", "workload", "namespace", "controller_type", "hpa", "monthly_cost",

@@ -26,6 +26,37 @@ def fname(cfg, stem, ext):
     return f"{slug(cfg['customer'])}-{stem}-{cfg['prepared']}-{cfg['version_tag']}.{ext}"
 
 
+# One subfolder per kind of file in every version folder, nothing loose at the top: the pages people
+# open (html/), the text the SE reads and diffs (md/), the files customers edit and forward (office/),
+# and the machine input the summary, change log and verifier read (data/).
+SUBDIR = {"html": "html", "md": "md", "docx": "office", "xlsx": "office", "csv": "office", "json": "data"}
+
+
+def out_path(cfg, stem, ext, base=None):
+    """Where an output goes: <version folder>/<subfolder for ext>/<fname>. The subfolder is created.
+
+    A file of the same name left loose at the top of the folder by a run before this layout is the
+    same artifact in its old place; it is removed, so an --overwrite re-render leaves one copy."""
+    root = Path(base) if base is not None else cfg.out()
+    d = root / SUBDIR.get(ext, "")
+    d.mkdir(parents=True, exist_ok=True)
+    name = fname(cfg, stem, ext)
+    old = root / name
+    if d != root and old.is_file():
+        old.unlink()
+    return d / name
+
+
+def existing_outputs(cfg):
+    """Every output already written for this version tag: in the subfolders, or loose at the top
+    from a run before the subfolder layout. The overwrite guard and --check read this, so neither
+    can miss files that moved into a subfolder."""
+    out = cfg.path("out_dir")
+    if not out.exists():
+        return []
+    return sorted(p for p in out.rglob(f"*-{cfg['version_tag']}.*") if p.is_file())
+
+
 # ---------------------------------------------------------------- shared text
 def money(a):
     """Dollar/Value-column text only. An unblocker's released_value is never shown
@@ -1040,16 +1071,16 @@ def _acol_value(a, c):
     return ", ".join(v) if isinstance(v, list) else v
 
 
-def render_tables(cfg, S, facts, out_dir):
+def render_tables(cfg, S, facts, out_dir=None):
     """The action grid as XLSX. A CSV of the same rows is written only when openpyxl is missing:
-    with the workbook present it is a duplicate, and one more file in the customer's folder."""
-    out_dir = Path(out_dir)
+    with the workbook present it is a duplicate, and one more file in the customer's folder.
+    `out_dir` is the version folder (default cfg.out()); the file goes in its office/ subfolder."""
     rows = [[_acol_value(a, c) for c in ACOLS] for a in S["actions"]]
     try:
         from openpyxl import Workbook
         from openpyxl.styles import Font
     except ImportError:
-        csvp = out_dir / fname(cfg, "optimization-plan", "csv")
+        csvp = out_path(cfg, "optimization-plan", "csv", out_dir)
         with open(csvp, "w", newline="") as fh:
             w = csv.writer(fh); w.writerow(ACOLS); w.writerows(rows)
         return [csvp]
@@ -1124,12 +1155,12 @@ def render_tables(cfg, S, facts, out_dir):
     for f in facts:
         for p in f["pools"]["long_lived"]:
             w4.append([f["name"], p["id"], p["machine"], p["nodes_avg"], round(p["idle"]), round(p["cost"]), (p["rec"] or {}).get("to"), round((p["rec"] or {}).get("save", 0))])
-    xp = out_dir / fname(cfg, "optimization-plan", "xlsx")
+    xp = out_path(cfg, "optimization-plan", "xlsx", out_dir)
     wb.save(xp)
     return made + [xp]
 
 
-def write_exec_summary(cfg, plan_json, out):
+def write_exec_summary(cfg, plan_json, out=None):
     """Render the one-page executive summary beside the plan, in both formats.
 
     Part of the standard output set, not a follow-up command: the .docx is what
@@ -1144,7 +1175,7 @@ def write_exec_summary(cfg, plan_json, out):
         print(f"warning: {script.name} not found; executive summary skipped", file=sys.stderr)
         return made
     for ext in ("docx", "html"):
-        dest = out / fname(cfg, "executive-summary", ext)
+        dest = out_path(cfg, "executive-summary", ext, out)
         try:
             r = subprocess.run(["node", str(script), str(plan_json), str(dest)],
                                capture_output=True, text=True, timeout=120)
@@ -1165,25 +1196,25 @@ def write_exec_summary(cfg, plan_json, out):
 
 
 def write_all(cfg, S, facts):
-    out = cfg.out()
+    """Write every output into its subfolder (see SUBDIR) and return the paths written."""
     made = []
-    def w(name, text):
-        p = out / name
+
+    def w(stem, ext, text):
+        p = out_path(cfg, stem, ext)
         p.write_text(text, encoding="utf-8"); made.append(p)
-    w(fname(cfg, "optimization-plan", "md"), render_plan_md(cfg, S))
-    w(fname(cfg, "optimization-plan", "html"), render_html(cfg, S, facts))
+        return p
+    w("optimization-plan", "md", render_plan_md(cfg, S))
+    w("optimization-plan", "html", render_html(cfg, S, facts))
     # The plan JSON is machine input - the executive summary, the change log on the next run and the
-    # verifier read it - not a deliverable, so it sits in data/ beside the reports rather than among them.
-    (out / "data").mkdir(exist_ok=True)
-    plan_json = out / "data" / fname(cfg, "optimization-plan", "json")
-    w(str(Path("data") / fname(cfg, "optimization-plan", "json")), json.dumps(S, indent=1, default=str))
+    # verifier read it - not a deliverable, so it sits in data/ rather than among the reports.
+    plan_json = w("optimization-plan", "json", json.dumps(S, indent=1, default=str))
     for f in facts:
-        w(fname(cfg, f"{f['name']}-findings", "md"), render_cluster_md(cfg, S, f))
+        w(f"{f['name']}-findings", "md", render_cluster_md(cfg, S, f))
     # POV automation kickoff, one page per cluster. Imported here, not at module top: pov.py
     # reuses this module's CSS and table scripts, so a top-level import would be circular.
     from . import pov
     for f in facts:
-        w(pov.pov_fname(cfg, f), pov.render_pov_html(cfg, f))
-    made += render_tables(cfg, S, facts, out)
-    made += write_exec_summary(cfg, plan_json, out)
+        w(pov.pov_stem(f), "html", pov.render_pov_html(cfg, f))
+    made += render_tables(cfg, S, facts)
+    made += write_exec_summary(cfg, plan_json)
     return made
