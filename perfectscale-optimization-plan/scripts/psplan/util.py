@@ -129,6 +129,17 @@ def plural(n, one, many=None):
     return f"{n:,} {one if n == 1 else (many or one + 's')}"
 
 
+def round_half_up(x):
+    """Round .5 away from zero, the way a reader expects and the way JavaScript's
+    Math.round does.
+
+    Python's built-in round() is half-to-even, so a 4.5-day window renders as
+    "4 days" in the Python-built plan and "5 days" in the Node-built executive
+    summary - the same measurement reported two ways in one pack. Day counts
+    must go through here on both sides of that boundary."""
+    return int(math.floor(x + 0.5))
+
+
 def human_list(items, conj="and"):
     items = list(items)
     if not items:

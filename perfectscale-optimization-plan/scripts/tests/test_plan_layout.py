@@ -1,6 +1,7 @@
 """Plan output layout and reading aids: every output sits in its subfolder (html/, md/, office/,
 data/), the CSV is a no-openpyxl fallback, every section opens collapsed, the Actions table filters (opening on Phase 1), and the
 bin-packing automation action that lets the node autoscaler turn smaller pods into fewer nodes."""
+import math
 import re
 import shutil
 import sys
@@ -14,6 +15,7 @@ import fixtures  # noqa: E402
 from psplan import model, render, verify  # noqa: E402
 from psplan.actions import Plan  # noqa: E402
 from psplan.config import Config  # noqa: E402
+from psplan.util import round_half_up  # noqa: E402
 
 
 class T(unittest.TestCase):
@@ -184,6 +186,58 @@ class T(unittest.TestCase):
         self.assertNotIn('<details class="sec" open', t)
         self.assertIn("Expand all", t)
         self.assertNotIn("re-measure on", t.lower())
+
+    # ---- counts in prose must survive the list that illustrates them
+    def test_a_truncated_pool_list_still_accounts_for_every_pool_it_counted(self):
+        """The pinned-pool step names only the worst few. Whatever it leaves out has to be
+        declared: a reader who counts four names under a promise of five has found a hole in
+        the evidence, and the dropped pools carry real idle dollars."""
+        a = next((x for x in self.S["actions"] if x["key"] == "pool_flex"), None)
+        if a is None:
+            self.skipTest("fixture has no pinned pools")
+        n = int(re.search(r"(\d[\d,]*) of \d", a["scope"]).group(1).replace(",", ""))
+        step = a["steps"][0]
+        if len(re.findall(r"`[^`]+` \(", step)) < n:
+            self.assertRegex(step, r"\d[\d,]* smaller pools?", "unnamed pinned pools go unmentioned")
+
+    def test_counts_of_one_do_not_render_as_plurals(self):
+        """'1 node pools' on a page an executive reads makes every other figure look unchecked."""
+        bad = re.compile(r"\b1 (?:node pools|pods|controllers|nodes|smaller pools|"
+                         r"running controller pods|controller pods|clusters|days)\b")
+        for a in self.S["actions"]:
+            for field in [a["title"], a.get("scope") or "", a.get("evidence") or "", *a["steps"]]:
+                self.assertIsNone(bad.search(field), f"{a['id']} plural at count 1: {field[:90]}")
+
+    def test_day_counts_round_the_same_way_in_python_and_javascript(self):
+        """The plan is built in Python and the executive summary in Node. Python's round() is
+        half-to-even, so a 4.5-day window became '4 days' in one and '5 days' in the other -
+        one measurement reported two ways in a single pack."""
+        self.assertEqual(round_half_up(4.5), 5, "must match JavaScript Math.round, not Python round")
+        for v in (0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 4.4, 4.6, 1.0):
+            self.assertEqual(round_half_up(v), math.floor(v + 0.5))
+        # The plan must hand the executive summary a whole-day count rather than let it round
+        # the 1-decimal value again: a raw 4.46-day window serializes as 4.5, and re-rounding
+        # that gives "5 days" on one page beside "4 days" on the other.
+        raw = {f["name"]: f["window_days"] for f in self.F}
+        for b in self.S["baselines"]:
+            self.assertIsInstance(b["days"], int)
+            self.assertEqual(b["days"], max(1, round_half_up(raw[b["name"]])),
+                             "days must come from the raw window, not the serialized 1dp value")
+        self.assertEqual(self.S["window_days_whole"], max(1, round_half_up(max(raw.values()))))
+
+    def test_the_autoscaler_gap_describes_the_share_it_actually_covers(self):
+        """The same rule fires at 85% of the node bill and at 3%. A fixed 'large share'
+        overclaims at the low end, which is exactly where a reader checks the arithmetic."""
+        a = next((x for x in self.S["actions"] if x["key"] == "autoscaler_labels"), None)
+        if a is None:
+            self.skipTest("fixture has no unlabelled pools")
+        node_cost = sum(f["pools"]["cost"] for f in self.F)
+        cost = sum(f["pools"]["unknown_autoscaler_cost"] for f in self.F)
+        if node_cost and cost / node_cost < 0.25:
+            # "rather than a large share of it" is the correct low-share wording, so match the
+            # claim itself ("gates a large share"), not the words it is built from.
+            self.assertNotIn("gates a large share", a["evidence"])
+            self.assertNotIn("High priority", a["evidence"])
 
 
 if __name__ == "__main__":

@@ -36,7 +36,8 @@ const gated = Math.round(S.automation_gated.share * 100);
 const gatedUsd = S.automation_gated.usd, hpaUsd = S.automation_gated.hpa_usd || 0;   // hpa_usd absent in older plan JSON
 const idlePct = Math.round(100 * I.total / I.node_cost);
 const nClusters = S.scope.cluster_names.length;
-const days = Math.round(S.window_days);
+// Same double-rounding guard as dayOf: take the plan's whole-day count when it offers one.
+const days = S.window_days_whole != null ? S.window_days_whole : Math.round(S.window_days);
 // S.window_days is the LONGEST cluster window. Quoting it alone hides an early baseline: one
 // cluster on 18 days and another on 4 read as "18 days of measured data" while the second is
 // scaled x8. Use the per-cluster baselines; derive them from run_rate_factor for older plan JSON.
@@ -46,13 +47,19 @@ const BASE = (Array.isArray(S.baselines) ? S.baselines
       const w = kv[1] > 1.001 ? 30 / kv[1] : S.window_days;
       return {name: kv[0], factor: kv[1], window_days: w, early: w < minHist};
     })).slice().sort(function (a, b) { return b.window_days - a.window_days; });
-const dayOf = b => Math.max(1, Math.round(b.window_days));
+// Prefer the whole-day count the plan already decided. Re-rounding window_days here double-rounds
+// it (the plan serializes it to 1 decimal), so a 4.46-day window printed as "5 days" on this page
+// and "4 days" in the plan. Fall back to rounding for plan JSON written before "days" existed.
+const dayOf = b => Math.max(1, b.days != null ? b.days : Math.round(b.window_days));
 const dMin = BASE.length ? dayOf(BASE[BASE.length - 1]) : days;
 const mixed = BASE.length > 1 && dMin !== days;
 const daysLabel = mixed ? dMin + ' to ' + days : String(days);
 const earlyB = BASE.filter(b => b.early);
 const EA = S.early_achievable || {usd: 0, obs: 0};
 const andList = xs => xs.length < 2 ? xs.join('') : xs.slice(0, -1).join(', ') + ' and ' + xs[xs.length - 1];
+// Mirrors psplan.util.plural. A count of one reaching the page as "1 node pools" or "1 pods"
+// is the first thing an executive reader notices, and it makes every other figure look unchecked.
+const plural = (n, one, many) => n + ' ' + (Number(n) === 1 ? one : (many || one + 's'));
 const annual = O.maximum.usd * 12;
 const annualAdj = (T.achievable_now_monthly + T.blocked_pending_monthly) * A.factor * 12;
 const inUse = I.node_cost - I.total;
@@ -154,11 +161,18 @@ const C = {
       return ['', stripTicks(d.text.replace(/\s+/g, ' ')) +
               (r100(d.usd) >= 100 ? ' Unlocks about ' + usd(r100(d.usd)) + ' a month.' : '')]; })],
     ['What the numbers rest on', [
-      ['', mixed
-        ? 'Figures come from measured data, not a sample or a model: ' +
-          andList(BASE.map(b => dayOf(b) + ' days on ' + b.name)) + '.'
-        : 'Figures come from ' + days + ' days of measured data across ' + nClusters +
-          ' clusters, not a sample or a model.'],
+      // "not a sample or a model" only holds while every window stands on its own. Once a
+      // cluster is scaled to a run rate the figure IS an extrapolation, and asserting otherwise
+      // one sentence before admitting the scaling is a contradiction a careful reader will catch.
+      ['', earlyB.length
+        ? 'Figures come from measured data - ' +
+          andList(BASE.map(b => plural(dayOf(b), 'day') + ' on ' + b.name)) +
+          ' - projected to a monthly rate where the window is short of ' + minHist + ' days.'
+        : (mixed
+            ? 'Figures come from measured data, not a sample or a model: ' +
+              andList(BASE.map(b => plural(dayOf(b), 'day') + ' on ' + b.name)) + '.'
+            : 'Figures come from ' + plural(days, 'day') + ' of measured data across ' +
+              plural(nClusters, 'cluster') + ', not a sample or a model.')],
       ...(earlyB.length ? [['', andList(earlyB.map(b => b.name)) + (earlyB.length > 1 ? ' have' : ' has') +
            ' under ' + minHist + ' days of history, so ' + (earlyB.length > 1 ? 'their' : 'its') +
            ' figures are scaled up to a monthly rate and are indicative until a full month is measured.' +
@@ -171,7 +185,8 @@ const C = {
            (nMem ? ' and ' + nMem + (nMem === '1' ? ' has' : ' have') + ' no memory limit' : '') + '. ' +
            (r100(oom.savings_monthly_usd) >= 100 ? 'Fixing that costs about ' + usd(r100(oom.savings_monthly_usd)) + ' a month'
              : 'Fixing that adds little or no spend') + ' and should proceed whatever is decided commercially.']] : []),
-      ...(opt ? [['', nOpt + ' pods carry settings that stop nodes draining, holding back node savings.']] : []),
+      ...(opt ? [['', plural(nOpt, 'pod') + (Number(nOpt) === 1 ? ' carries' : ' carry') +
+           ' settings that stop nodes draining, holding back node savings.']] : []),
       ...(apShare > 0.3 ? [['', 'Most idle sits on short-lived pools the autoscaler creates, so its cause ' +
            'needs confirming before any of it is claimed.']] : []),
     ]],

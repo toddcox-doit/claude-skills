@@ -15,7 +15,7 @@ from datetime import date, timedelta
 
 from .goal import goal_check
 from .model import managed_ns, short_name
-from .util import cores, gib, human_list, pct, plural, roi_score, usd
+from .util import cores, gib, human_list, pct, plural, roi_score, round_half_up, usd
 
 TIERS = ["XS", "S", "M", "L"]
 # Which PerfectScale product a recommendation comes from. PodFit = workload requests/automation; InfraFit = node pools and what blocks node scale-down.
@@ -148,10 +148,10 @@ class Plan:
         reads as "about 18 days" and its x8 run-rate scaling disappears from the sentence."""
         F = self.F
         if len(F) == 1 or (max(f["window_days"] for f in F) - min(f["window_days"] for f in F) < 1 and not any(f["early"] for f in F)):
-            return f"about {self.window:.0f} days"
+            return f"about {round_half_up(self.window):,} days"
         parts = []
         for f in sorted(F, key=lambda f: -f["window_days"]):
-            d = max(1, round(f["window_days"]))
+            d = max(1, round_half_up(f["window_days"]))
             s = f"{d} day{'s' if d != 1 else ''} on {f['name']}"
             if f["early"]:
                 s += f" (an early baseline under {self.cfg['min_history_days']} days, scaled x{f['factor']:.2f} to a 30-day run-rate)"
@@ -642,17 +642,17 @@ class Plan:
         owners = [f["lanes"]["controller"]["owners"] for f in fs]
         t, r = effort("S", [])
         self.add("stale_optout", action_type="unevictable_karpenter_optout", title="Remove stale do-not-evict annotations from long-running controllers",
-                 cluster=self.names(fs), scope=f"{pods} pods across {len(names)} controllers on long-lived node pools",
+                 cluster=self.names(fs), scope=f"{plural(pods, 'pod')} across {plural(len(names), 'controller')} on long-lived node pools",
                  savings_monthly_usd=0, savings_basis="blocked_pending", confidence="high", effort_tier=t,
                  effort_rationale=r + "; applying it rolls the affected pods once, like any normal deploy", change_risk="low", owner_role="app-team", phase=2, lane="config",
                  owner_hint=sorted({o for l in owners for o in l})[:3], _pools=pools, _uids=sorted({f["uid"] for f in fs}),
-                 steps=[f"Confirm the blockers: {pods} running controller pods carry `{ann}: {ann_val}` and sit on long-lived pools. PerfectScale rates removal low risk, high confidence.",
+                 steps=[f"Confirm the blockers: {plural(pods, 'running controller pod')} carry `{ann}: {ann_val}` and sit on long-lived pools. PerfectScale rates removal low risk, high confidence.",
                         f"Find where the annotation is set - usually one shared Helm value or base manifest managed through {self.gitops}.",
                         "Remove it for long-running controllers. Leave it on running batch jobs: evicting those kills the run.",
                         "Apply on the lowest-risk cluster first, in a quiet window, and watch node count for 48 hours before the rest.",
                         "Verify: the do-not-evict blocker count on the affected pools falls and node count begins tracking demand."],
                  verification="Do-not-evict annotation count on long-lived pools falls; node count tracks demand",
-                 evidence=f"{pods} controller pods on long-lived pools carry a do-not-evict annotation (running jobs, which should keep it, are not counted). This does not save money by itself - it is what lets the node-pool actions below remove nodes.")
+                 evidence=f"{plural(pods, 'controller pod')} on long-lived pools carry a do-not-evict annotation (running jobs, which should keep it, are not counted). This does not save money by itself - it is what lets the node-pool actions below remove nodes.")
 
     # ---- PDB
     def r_pdb(self):
@@ -778,19 +778,27 @@ class Plan:
         n = sum(f["pools"]["unknown_autoscaler_n"] for f in fs)
         tot = sum(f["pools"]["n"] for f in self.F)
         cost = sum(f["pools"]["unknown_autoscaler_cost"] for f in fs)
-        share = n / tot if tot else 0
+        node_cost = sum(f["pools"]["cost"] for f in self.F)
+        # How much this gap actually gates, not how much it gated the first time this rule was
+        # written. The same rule fires at 85% of the node bill and at 3%; a fixed "large share"
+        # overclaims at the low end, which is precisely where a reader checks the arithmetic.
+        cost_share = (cost / node_cost) if node_cost else 0
+        weight = (f"High priority because it is cheap to fix and it gates a large share of the node-side "
+                  f"opportunity ({pct(cost, node_cost)} of node spend)." if cost_share >= 0.25 else
+                  f"Cheap to fix, and worth closing before the node-side findings are presented, though it "
+                  f"covers {pct(cost, node_cost)} of node spend rather than a large share of it.")
         t, r = effort("XS", [])
         self.add("autoscaler_labels", action_type="other",
                  rationale="Not a PodFit/InfraFit finding from the catalog: the autoscaler type is unreadable, which is a data-visibility "
                            "defect on the customer's collection setup, not a capacity or right-sizing action. Scored like a labelling fix "
                            "(XS, platform-owned) because that is the actual remediation.",
-                 title=f"Label the {n} node pools reporting no autoscaler",
+                 title=f"Label the {plural(n, 'node pool')} reporting no autoscaler",
                  cluster=self.names(fs), scope=f"{n} of {tot} pools, carrying {usd(cost)}/mo of node cost",
                  savings_monthly_usd=0, savings_basis="achievable_now", confidence="high",
                  effort_tier=t, effort_rationale=r + " - a labelling fix, not a capacity change",
                  change_risk="low", owner_role="platform", phase=1, lane="config", is_unblocker=True,
                  _uids=sorted({f["uid"] for f in fs}),
-                 steps=[f"Confirm the gap: {n} of {tot} node pools report their autoscaler as unknown, covering {usd(cost)}/mo of node spend.",
+                 steps=[f"Confirm the gap: {n} of {tot} node pools report their autoscaler as unknown, covering {usd(cost)}/mo of node spend ({pct(cost, node_cost)} of it).",
                         "This is a discovery problem, not a capacity one: without the autoscaler type PerfectScale cannot tell whether a pool is able to consolidate, so idle on these pools cannot be acted on with confidence.",
                         "Check that the cluster's autoscaler is deployed with the labels PerfectScale reads, and that the agent can see the node group or NodePool objects.",
                         f"Re-check after the next collection: {CLOUD.get(self.cloud, CLOUD['unknown'])['autoscaler_review']} becomes reviewable once the type is known.",
@@ -798,7 +806,7 @@ class Plan:
                  verification="Pools reporting autoscaler 'unknown' falls to zero",
                  evidence=(f"{n} of {tot} pools ({pct(n, tot)}) report no autoscaler type, across {usd(cost)}/mo of node spend. "
                            "Every InfraFit conclusion about whether a pool can shrink is weaker until this is fixed. "
-                           "High priority because it is cheap to fix and it gates a large share of the node-side opportunity."))
+                           + weight))
 
     def r_pool_flex(self):
         """Right-sizing pods on a pool whose node count never moves frees
@@ -811,8 +819,15 @@ class Plan:
         idle = sum(f["pools"]["pinned_idle"] for f in fs)
         if idle < self.T["pool_idle_min_usd"]:
             return
-        worst = sorted([p for f in fs for p in f["pools"]["pinned"]], key=lambda p: -p["idle"])[:4]
-        where = human_list([f"`{p['id']}` ({p['nodes_min']:.0f} nodes, {usd(p['idle'])}/mo idle)" for p in worst])
+        pinned = sorted([p for f in fs for p in f["pools"]["pinned"]], key=lambda p: -p["idle"])
+        worst, rest = pinned[:4], pinned[4:]
+        where = human_list([f"`{p['id']}` ({plural(round_half_up(p['nodes_min']), 'node')}, {usd(p['idle'])}/mo idle)"
+                            for p in worst])
+        # Naming only the worst few keeps the sentence readable, but the count in front of it
+        # has to keep adding up: a reader who counts four names under a promise of five has
+        # found a hole in the evidence, not a stylistic choice. Account for the remainder.
+        if rest:
+            where += f", and {plural(len(rest), 'smaller pool')} holding {usd(sum(p['idle'] for p in rest))}/mo"
         t, r = effort("S", [])
         atype = "autoscaler_tune_karpenter" if self.cloud == "aws" else "autoscaler_tune_ca"
         self.add("pool_flex", action_type=atype,
@@ -1389,12 +1404,19 @@ class Plan:
         return {
             "adoption": adoption, "fit_split": self.fit_split(A),
             "status": self.cfg.get("status"), "tenant": self.cfg["customer"], "generated": self.cfg["prepared"], "cloud": self.cloud, "early": self.early,
-            "window_days": round(self.window, 1), "run_rate_factor": {f["name"]: round(f["factor"], 3) for f in self.F},
+            "window_days": round(self.window, 1), "window_days_whole": max(1, round_half_up(self.window)),
+            "run_rate_factor": {f["name"]: round(f["factor"], 3) for f in self.F},
             # window_days above is the LONGEST window, kept for older readers. Anything that tells a
             # reader how much data the plan rests on must use baselines instead: with one cluster on 18
             # days and another on 4, "18 days of measured data" hides that the second is extrapolated.
             "min_history_days": self.cfg["min_history_days"],
-            "baselines": [{"name": f["name"], "window_days": round(f["window_days"], 1), "factor": round(f["factor"], 3), "early": bool(f["early"])} for f in self.F],
+            # "days" is the whole-day count to print, decided once here. Without it the
+            # executive summary re-rounds the 1-decimal "window_days" and double-rounds: a raw
+            # 4.46-day window serializes as 4.5, which rounds up to "5 days" there while the
+            # prose built from the raw value says "4 days" - one window, two numbers, one pack.
+            "baselines": [{"name": f["name"], "window_days": round(f["window_days"], 1),
+                           "days": max(1, round_half_up(f["window_days"])),
+                           "factor": round(f["factor"], 3), "early": bool(f["early"])} for f in self.F],
             "early_achievable": self.early_achievable(A),
             "scope": {"clusters_analyzed": len(self.F), "cluster_names": [f["name"] for f in self.F]},
             "totals": {"achievable_now_monthly": round(ach), "blocked_pending_monthly": round(tot["blocked_pending"]),
