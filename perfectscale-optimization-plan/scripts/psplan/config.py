@@ -43,6 +43,11 @@ DEFAULTS = {
     # because the public API carries no image or runtime field. Matched on
     # workload name or namespace. See references/methodology.md.
     "jvm_patterns": [],
+    # Declared JVM workloads (by exact workload name) the customer has decided to automate anyway, with
+    # their owners moving the heap setting alongside the memory request. They stay flagged for the
+    # heap-aware procedure, but are no longer held out: their savings return to the automation waves
+    # and the generated CRDs no longer disable them. Set only after that conversation.
+    "jvm_automate": [],
     # Namespaces whose pod CPU/memory HPAs the customer has confirmed are pinned (minReplicas ==
     # maxReplicas), so a smaller request cannot make them scale. The public API carries no HPA min/max,
     # so this is only ever set after asking - never inferred from flat replica counts, which an HPA

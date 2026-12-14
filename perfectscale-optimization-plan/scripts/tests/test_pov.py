@@ -437,3 +437,56 @@ class T(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ClusterWideCrd(unittest.TestCase):
+    """The complete cluster-wide ClusterAutomationConfig option on the kickoff page."""
+
+    def setUp(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        from psplan import pov
+        self.pov = pov
+        self.ns = [{"ns": "kube-system", "managed": True, "excl": []},
+                   {"ns": "calico-system", "managed": True, "excl": []},
+                   {"ns": "db", "managed": False, "excl": [{"type": "StatefulSet", "name": "pg", "reason": "stateful"}]}]
+
+    def docs(self, hpa=None):
+        import yaml
+        lines = self.pov.cluster_wide_lines("c1", "2026-01-01", self.ns)
+        out = []
+        for l in lines:
+            out += (hpa or self.pov.cluster_wide_hpa_stub().rstrip("\n").split("\n")) if l == self.pov.HPA_MARK else [l]
+        return [d for d in yaml.safe_load_all("\n".join(out)) if d], out
+
+    def test_kube_system_is_explicitly_disabled(self):
+        docs, _ = self.docs()
+        k = [d for d in docs if d["kind"] == "NamespaceAutomationConfig" and d["metadata"]["namespace"] == "kube-system"]
+        self.assertEqual(len(k), 1)
+        self.assertEqual(k[0]["spec"]["automation"]["operational"]["automationMode"], "Disabled")
+
+    def test_cluster_config_matches_reference_shape(self):
+        docs, out = self.docs()
+        a = docs[0]["spec"]["automation"]
+        self.assertEqual(docs[0]["kind"], "ClusterAutomationConfig")
+        self.assertEqual(a["hpa"]["operational"]["automationMode"], "Disabled")
+        for t in ("Deployment", "StatefulSet", "DaemonSet"):
+            self.assertEqual(a["workloadTypes"][t]["operational"]["automationMode"], "Enabled")
+        self.assertLessEqual(max(len(l) for l in out), 80)
+
+    def test_managed_and_stateful_kept_out(self):
+        docs, _ = self.docs()
+        names = {(d["kind"], d["metadata"].get("namespace")) for d in docs}
+        self.assertIn(("NamespaceAutomationConfig", "calico-system"), names)
+        self.assertIn(("WorkloadAutomationConfig", "db"), names)
+
+    def test_ticked_jvm_group_drops_its_disabled_config(self):
+        import yaml
+        ns = [{"ns": "kube-system", "managed": True, "excl": []},
+              {"ns": "a", "managed": False, "excl": [{"type": "Deployment", "name": "trino-worker", "reason": "jvm", "pot": 5},
+                                                      {"type": "StatefulSet", "name": "pg", "reason": "stateful", "pot": 1}]}]
+        def names(on):
+            docs = [d for d in yaml.safe_load_all("\n".join(self.pov.cluster_wide_lines("c", "p", ns, jvm_on=on)).replace(self.pov.HPA_MARK, "")) if d]
+            return {d["spec"]["targetRef"]["name"] for d in docs if d["kind"] == "WorkloadAutomationConfig"}
+        self.assertEqual(names(()), {"trino-worker", "pg"})
+        self.assertEqual(names(("trino-worker",)), {"pg"})   # stateful stays held out regardless
+        self.assertEqual([g["g"] for g in self.pov.jvm_groups(ns)], ["trino-worker"])

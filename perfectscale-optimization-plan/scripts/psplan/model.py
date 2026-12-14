@@ -383,7 +383,9 @@ def pov_namespaces(w, R):
                 a["types"].append(x["type"])
             continue
         reason = ("held_out" if x["_lane"] == "held_out" else "stateful" if x["_lane"] == "stateful"
-                  else "jvm" if x.get("_jvm") else None)
+                  else "jvm" if x.get("_jvm") and not x.get("_jvm_auto") else None)
+        if not reason and x.get("_jvm"):   # declared JVM, but the customer chose to automate it
+            a.setdefault("jvm_auto", []).append({"name": x["name"], "type": x["type"], "pot": R(max(x["potential_savings"], 0.0))})
         if reason:
             a["excl"].append({"name": x["name"], "type": x["type"], "reason": reason,
                               "pot": R(max(x["potential_savings"], 0.0))})
@@ -658,7 +660,7 @@ def fingerprint(cfg, cluster, files):
     relevant = {k: cfg[k] for k in ("exclusions", "held_out_from_automation", "stateful_patterns", "managed_namespaces",
                                     "auto_provisioned_pool_patterns", "gpu_pool_patterns", "thresholds", "scale_to_days",
                                     "min_history_days", "cloud", "eligibility_file", "hpa_file",
-                                    "jvm_patterns", "nonprod_patterns", "pov_top_n", "pov_savings_weight",
+                                    "jvm_patterns", "jvm_automate", "nonprod_patterns", "pov_top_n", "pov_savings_weight",
                                     # changes each workload's HPA class: a stale cache would keep pinned workloads on Hold
                                     "hpa_pinned_namespaces")}
     h.update(json.dumps(relevant, sort_keys=True).encode())
@@ -784,6 +786,7 @@ def _load(cfg, cluster, d):
         # including it buries the services that matter under thousands of pods.
         x["_jvm"] = bool(jvm_rx and x["_lane"] != "job"
                          and (jvm_rx.search(x["name"]) or jvm_rx.search(x["namespace"])))
+        x["_jvm_auto"] = bool(x["_jvm"] and x["name"] in set(cfg.get("jvm_automate") or ()))   # the customer chose to automate it
         st = elig_map.get(x.get("id"))
         x["_elig"] = st
         x["_hpa"] = hpa_map.get(x.get("id"))
@@ -942,11 +945,16 @@ def _load(cfg, cluster, d):
                          "ctl_pot": lanes["controller"]["pot"]}
 
     jv = [x for x in w if x.get("_jvm")]
+    jauto = set(cfg.get("jvm_automate") or ())
+    jheld = [x for x in jv if x["name"] not in jauto]
     out["jvm"] = {"n": len(jv), "pot": R(sum(x["potential_savings"] for x in jv)),
                   "cost": R(sum(x["cost"] for x in jv)),
                   "oom": sum(1 for x in jv if has_oom(x)),
-                  "in_automation": sum(1 for x in jv if x["_lane"] == "controller"),
-                  "pot_in_automation": R(sum(x["potential_savings"] for x in jv if x["_lane"] == "controller")),
+                  "in_automation": sum(1 for x in jheld if x["_lane"] == "controller"),
+                  # Only the held-out ones: a workload the customer chose to automate stays in the waves.
+                  "pot_in_automation": R(sum(x["potential_savings"] for x in jheld if x["_lane"] == "controller")),
+                  "pot_in_automation_o": sum(x["potential_savings"] for x in jheld if x["_lane"] == "controller"),
+                  "auto_n": len(jv) - len(jheld), "auto_pot": R(sum(x["potential_savings"] for x in jv if x["name"] in jauto)),
                   "names": sorted({short_name(x["name"]) for x in jv})[:6],
                   "declared": bool(jvm_rx)}
     out["pr_env_labels"] = sum(1 for x in w if any(k.startswith("label_dev_env") or k == "label_pr_number" for k in (x.get("workload_labels") or {})))
@@ -1146,6 +1154,9 @@ def _load(cfg, cluster, d):
         a["risk"] = a["risk"] or (r0.get("remediation") or {}).get("risk")
         a["details"] = a["details"] or r0.get("details")
         by_pool[ng_id][code] += 1
+    pend = collections.Counter((q["workload"]["name"], q["namespace"]) for q in ung
+                               if q.get("phase") == "Pending" and (q.get("workload") or {}).get("name") and not str(q["namespace"]).startswith("__"))
+    out["pending_pods"] = [{"workload": k[0], "ns": k[1], "n": v} for k, v in pend.most_common(5)]
     out["unevictable"] = {
         "listed": len(ung), "blocking": len(blk), "blocking_ll": sum(v["ll"] for v in by_code.values()),
         "partial": bool(not exists(d / "unevictable-full.jsonl") and exists(d / "unevictable-topgroups.jsonl")),

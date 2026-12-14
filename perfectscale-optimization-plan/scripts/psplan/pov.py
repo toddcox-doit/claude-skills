@@ -194,7 +194,153 @@ def cluster_doc():
                      "workload settings override both, so automation runs only where the namespace and workload "
                      "files enable it - the POV scope, and nothing outside it.")
             + "    workloadTypes:\n" + types
-            + "    hpa:\n      operational:\n        automationMode: \"Disabled\"\n")
+            + "    hpa:\n      operational:\n        automationMode: Disabled\n")
+
+
+HPA_MARK = "__HPA__"   # the one line the browser replaces with the hpa block, or a Disabled stub
+
+
+def cluster_wide_parts(cluster, prepared, namespaces):
+    """The complete, cluster-wide ClusterAutomationConfig option: automation Enabled for the common
+    controller kinds across the cluster, kube-system (and the other platform-managed namespaces)
+    explicitly Disabled, and a Disabled config for each stateful, JVM or held-out workload. The
+    operational block follows PerfectScale's cluster CRD docs and the example the customer teams use
+    (automationStrategy inPlace, rollout pause, injected sidecars handled, init/runtime split, memory
+    limits left alone); the hpa block and workloadTypes sit at spec.automation level as in that example.
+    The cluster-scope switches are Enabled here on purpose, unlike the prerequisite file, which is
+    Disabled everywhere: apply one or the other, never both."""
+    o = [_cm(0, f"Cluster: {cluster}. From the POV automation kickoff page prepared {prepared}.")
+         + _cm(0, "COMPLETE CLUSTER-WIDE OPTION. Unlike the cluster prerequisite file (every kind Disabled), this "
+                  "enables automation for Deployments, StatefulSets and DaemonSets across the whole cluster. "
+                  "Apply this file or the prerequisite plus namespace/workload files, not both: a cluster only "
+                  "has one ClusterAutomationConfig.")
+         + _cm(0, "kube-system is excluded explicitly below (NamespaceAutomationConfig, Disabled). The agent "
+                  "also skips it by default; to exclude it in the agent itself too, set "
+                  "settings.excludedNamespaces[0]=kube-system on the psc-autoscaler Helm chart.")
+         + _cm(0, "Nothing has been applied. Review, then apply with: kubectl apply -f <this file>")
+         + "---\n"]
+    op = [
+        _kv(6, "stopAllAutomation: false", "global kill switch: true pauses pod and HPA automation"),
+        _kv(6, "cleanupAllAutomation: false", "true stops automation and reverts every change it made"),
+        _kv(6, "automationStrategy: inPlace", "resize in place; evictMutate recreates pods"),
+        _kv(6, "podResizePendingStrategy: rollingRestart", "when an in-place resize cannot fit"),
+        _kv(6, "duringRolloutInProgress: pause", "hold new recommendations during a rollout"),
+        _kv(6, "nodeSizeAwareAutomation: separated", "size recommendations by node size"),
+        "      injectedSidecars:\n" + _kv(8, "enabled: true", "handle service-mesh and other injected sidecars"),
+        "      splitInitRuntimeRecommendations:\n        cpuManagement:\n          enabled: true\n"
+        "        memoryManagement:\n          enabled: true\n",
+        "      timeConstraints:\n" + _kv(8, "wasteMaxAutomationFrequency: 4h", "apply decreases at most this often")
+        + _kv(8, "fixResiliencyMaxAutomationFrequency: 30m", "apply increases at most this often"),
+        "      restrictions:\n" + _kv(8, "workloadMinWasteUSDPerMonth: 5", "act only above $5 of monthly waste"),
+        "        cpuManagement:\n          request:\n"
+        + _kv(12, "increaseEnabled: false", "cost profile: never raise requests; turn on after the baseline")
+        + _kv(12, "decreaseEnabled: true", "lower CPU requests to remove waste")
+        + "          limit:\n" + _cm(12, KEEP_LIMIT_NOTE) + "            " + KEEP_LIMIT_LINE + "\n",
+        "        memoryManagement:\n          request:\n"
+        + _kv(12, "increaseEnabled: false", "cost profile: never raise requests; turn on after the baseline")
+        + _kv(12, "decreaseEnabled: true", "lower memory requests to remove waste")
+        + "          limit:\n" + _kv(12, "increaseEnabled: false", "memory limits stay as they are")
+        + _kv(12, "decreaseEnabled: false") + _kv(12, "inPlaceDecreaseEnabled: true", "an in-place resize may still lower them")
+        + "            fastOOMReaction:\n              enabled: true\n",
+    ]
+    types = "".join(f"      {t}:\n        operational:\n          automationMode: Enabled\n"
+                    for t in ("Deployment", "StatefulSet", "DaemonSet"))
+    o.append(f"apiVersion: {API}\nkind: ClusterAutomationConfig\nmetadata:\n  name: cluster-automation-config\n"
+             "spec:\n  automation:\n    operational:\n" + "".join(op) + HPA_MARK + "\n    workloadTypes:\n" + types)
+    managed = sorted({n["ns"] for n in namespaces if n["managed"]} - {"kube-system"})
+    o.append("---\n" + _cm(0, "Explicit exclusion: kube-system is never automated.")
+             + f"apiVersion: {API}\nkind: NamespaceAutomationConfig\nmetadata:\n  name: kube-system-automation-off\n"
+             "  namespace: kube-system\nspec:\n  automation:\n    operational:\n      automationMode: Disabled\n")
+    for ns in managed:
+        o.append("---\n" + _cm(0, "Platform-managed namespace: the platform reconciles these manifests, so "
+                                  "any resize would be reverted. Kept out, as on the rest of this page.")
+                 + f"apiVersion: {API}\nkind: NamespaceAutomationConfig\nmetadata:\n  name: {q(ns + '-automation-off')}\n"
+                 f"  namespace: {q(ns)}\nspec:\n  automation:\n    operational:\n      automationMode: Disabled\n")
+    jvm = []
+    for n in namespaces:
+        if n["managed"]:
+            continue
+        for x in n["excl"]:
+            doc = "---\n" + exclusion_doc(n["ns"], x)
+            if x["reason"] == "jvm":
+                jvm.append((x["name"], doc.split("\n")))   # written unless the customer ticks the group
+            else:
+                o.append(doc)
+    return "".join(o).split("\n"), jvm
+
+
+def cluster_wide_lines(cluster, prepared, namespaces, jvm_on=()):
+    """Joined cluster-wide file. JVM workloads are held out (a Disabled config each) unless their group
+    name is in jvm_on, i.e. the customer chose to automate them."""
+    base, jvm = cluster_wide_parts(cluster, prepared, namespaces)
+    return base + [l for g, doc in jvm if g not in set(jvm_on) for l in doc]
+
+
+def cluster_wide_hpa_stub():
+    return (_cm(4, "HPA automation stays Disabled until the automation agent v1.0.71+ and exporter v1.1.28+ are "
+                   "confirmed. Tick them in the HPA automation section of the page and this becomes the Enabled block.")
+            + "    hpa:\n      operational:\n        automationMode: Disabled\n")
+
+
+def jvm_groups(namespaces):
+    """The declared JVM workloads, one row per workload name (a per-customer name repeated across
+    namespaces is one decision)."""
+    g = {}
+    for n in namespaces:
+        if n["managed"]:
+            continue
+        for x in [dict(y, auto=False) for y in n["excl"] if y["reason"] == "jvm"] + [dict(y, auto=True) for y in n.get("jvm_auto") or ()]:
+            r = g.setdefault(x["name"], {"g": x["name"], "type": x["type"], "n": 0, "pot": 0.0, "ns": set(), "auto": x["auto"]})
+            r["n"] += 1
+            r["pot"] += x.get("pot") or 0
+            r["ns"].add(n["ns"])
+    return sorted(g.values(), key=lambda r: (r["auto"], -r["pot"], r["g"]))
+
+
+def _jvm_section(f, pv, namespaces):
+    gs = jvm_groups(namespaces)
+    if not gs:
+        return ""
+    tot = sum(r["pot"] for r in gs)
+    rows = "".join(
+        f"<tr><td><label><input type=checkbox class=jvmck value='{e(r['g'])}'"
+        + (" checked disabled> Automated (customer decision)" if r["auto"] else "> Automate") + "</label></td>"
+        f"<td data-v='{e(r['g'])}'>{e(r['g'])}<div class=mut>{e(r['type'])}</div></td>"
+        f"<td class=num data-v='{r['n']}'>{r['n']}</td><td class=num data-v='{len(r['ns'])}'>{len(r['ns'])}</td>"
+        f"<td class=num data-v='{r['pot']:.2f}'>{usd(r['pot'])}/mo</td></tr>" for r in gs)
+    return ("<h2>JVM workloads: decide with the owners</h2><p class=mut>These "
+            f"{plural(sum(r['n'] for r in gs), 'workload')} ({usd(tot)}/mo of potential savings) were declared as running on a "
+            "managed runtime such as the JVM. The runtime sets its own memory from a heap flag, so lowering a container's "
+            "memory request without moving that flag in the same change ends in an OOMKill rather than a saving. By default "
+            "each one is <b>held out</b>: every generated file writes a Disabled config for it, and the plan carries its "
+            "savings as manual, heap-aware work.</p>"
+            "<p>Use this table for the conversation with the owners. Tick a group to <b>automate</b> it: its Disabled config is "
+            "left out of the cluster-wide file and of the namespace files you generate, so only tick what an owner has agreed to "
+            "move with the heap. Namespaces made up only of held-out workloads are not in the namespace picker, so for those the "
+            "tick applies to the cluster-wide file only.</p>"
+            "<div class=wrap><table class='sort nrsz'><thead><tr><th>Decision</th><th>Workload</th><th>Copies</th>"
+            "<th>Namespaces</th><th>Potential savings</th></tr></thead><tbody>" + rows + "</tbody></table></div>"
+            "<p id=jvmstate class=hpastate></p>")
+
+
+def _cluster_crd_section(f, pv, namespaces):
+    lines = cluster_wide_lines(f["name"], "", namespaces) + [l for g, d in cluster_wide_parts(f["name"], "", namespaces)[1] for l in d]
+    n_docs = sum(1 for x in lines if x == "---")
+    nex = sum(len(n["excl"]) for n in namespaces if not n["managed"])
+    nman = len({n["ns"] for n in namespaces if n["managed"]} - {"kube-system"})
+    return ("<h2>Cluster-wide automation CRD</h2><p class=mut>A complete ClusterAutomationConfig for the case where the "
+            "customer wants automation across the whole cluster rather than the POV scope above. It follows PerfectScale's "
+            "cluster CRD documentation: pod automation Enabled for Deployments, StatefulSets and DaemonSets, the cost "
+            "profile (requests can only go down, memory limits untouched), and the hpa block at the same level. "
+            "<b>kube-system is excluded explicitly</b> with its own Disabled NamespaceAutomationConfig"
+            + (f", as are {plural(nman, 'other platform-managed namespace')}" if nman else "")
+            + f", and {plural(nex, 'stateful, JVM or held-out workload')} {'is' if nex == 1 else 'are'} kept out with a Disabled "
+            "WorkloadAutomationConfig. The cluster has one ClusterAutomationConfig: use this file <i>instead of</i> the "
+            "cluster prerequisite above, never next to it.</p>"
+            "<p id=cwstate class=hpastate></p>"
+            "<details class=cwdoc><summary>Preview and download the cluster-wide CRD (" + plural(n_docs, "document") + ")</summary>"
+            "<p><button type=button id=cwcopy>Copy</button> <button type=button id=cwdl>Download (.yaml)</button></p>"
+            "<pre><code id=cwyaml></code></pre></details>")
 
 
 def _para(*texts):
@@ -266,7 +412,7 @@ def hpa_block(opts, ind=4):
     def rng(name, mn, mx, cm):
         return (f"{sp}      {name}:\n{sp}        enabled: true\n{sp}        min: {mn}  # {cm}\n"
                 + (f"{sp}        max: {mx}\n" if mx else ""))
-    return (f"{sp}hpa:\n{sp}  operational:\n{sp}    automationMode: \"Enabled\"  # PerfectScale HPA automation\n"
+    return (f"{sp}hpa:\n{sp}  operational:\n{sp}    automationMode: Enabled  # PerfectScale HPA automation\n"
             f"{sp}    restrictions:\n"
             + rng("minReplicas", opts["min_floor"], opts.get("min_max"), "lowest minReplicas PerfectScale writes")
             + rng("cpuTrigger", opts["cpu_min"], opts.get("cpu_max"), "lowest CPU trigger (%) it writes")
@@ -328,7 +474,7 @@ def ns_enabled(n, selected):
     return [t for t in POV_CR_TYPES if t in set(selected) and t in n["auto"]]
 
 
-def bundle_ns(cluster, prepared, namespaces, checked, selected, hpa=None):
+def bundle_ns(cluster, prepared, namespaces, checked, selected, hpa=None, jvm_on=()):
     """Namespace scope: the cluster prerequisite, then one file per checked namespace holding its
     NamespaceAutomationConfig and a Disabled config for each workload kept out of it. Platform-
     managed and fully kept-out namespaces are never written, and a namespace with none of the
@@ -346,7 +492,7 @@ def bundle_ns(cluster, prepared, namespaces, checked, selected, hpa=None):
         en = ns_enabled(n, selected)
         if not en:
             continue
-        ex = [x for x in n["excl"] if x["type"] in en]
+        ex = [x for x in n["excl"] if x["type"] in en and not (x["reason"] == "jvm" and x["name"] in set(jvm_on))]
         head = (heads["nsfile"].replace("__NSNAME__", n["ns"]).replace("__TYPES__", ", ".join(en))
                 .replace("__NEX__", str(len(ex))))
         doc = namespace_doc(n["ns"], en)
@@ -370,10 +516,11 @@ def page_data(cluster, prepared, rows, namespaces=()):
         "cluster_doc": L(cluster_doc()), "ns_head": L(NS_HEAD),
         "type_block": {t: L(ns_type_block(t)) for t in POV_CR_TYPES},
         "hpa_defaults": HPA_DEFAULTS,
+        "cw_lines": cluster_wide_parts(cluster, prepared, namespaces)[0], "cw_jvm": [{"g": g, "lines": d} for g, d in cluster_wide_parts(cluster, prepared, namespaces)[1]], "cw_stub": cluster_wide_hpa_stub().rstrip("\n").split("\n"),
         "rows": [{"rank": r["rank"], "ns": r["ns"], "name": r["name"], "type": r["type"], "file": wl_file(r),
                   "hpa": r.get("hpa_class") == "pod_resource", "wl_doc": L(workload_doc(r))} for r in rows],
         "namespaces": [{"ns": n["ns"], "ns_q": q(n["ns"]), "auto": n["auto"], "hpa_n": (n.get("hpa") or {}).get("n", 0),
-                        "excl": [{"type": x["type"], "doc": L(exclusion_doc(n["ns"], x))} for x in n["excl"]]}
+                        "excl": [{"type": x["type"], "g": x["name"] if x["reason"] == "jvm" else None, "doc": L(exclusion_doc(n["ns"], x))} for x in n["excl"]]}
                        for n in namespaces if not n["managed"] and not n.get("held")],
     }
 
@@ -382,7 +529,7 @@ def page_data(cluster, prepared, rows, namespaces=()):
 # bundle_ns() line for line; tests run both under node and compare the output byte-for-byte.
 # Lines are built as a list and joined, never written as a key followed by an escaped newline: that
 # pattern reads as a Windows drive path to verify.py's leak scanner (see the module docstring).
-JS_HPA = """function psHpa(o){var sp='    ',L=[sp+'hpa',sp+'  operational',sp+'    automationMode: "Enabled"  # PerfectScale HPA automation',sp+'    restrictions'];
+JS_HPA = """function psHpa(o){var sp='    ',L=[sp+'hpa',sp+'  operational',sp+'    automationMode: Enabled  # PerfectScale HPA automation',sp+'    restrictions'];
 L[0]+=':';L[1]+=':';L[3]+=':';
 function rng(nm,mn,mx,cm){L.push(sp+'      '+nm+':');L.push(sp+'        enabled: true');L.push(sp+'        min: '+mn+'  # '+cm);if(mx)L.push(sp+'        max: '+mx)}
 rng('minReplicas',o.min_floor,o.min_max,'lowest minReplicas PerfectScale writes');
@@ -413,7 +560,7 @@ var hon={};((hpa&&hpa.on)||[]).forEach(function(n){hon[n]=1});var opts=hpa?hpa.o
 var out=[{name:D.slug+'-cluster-automation-config.yaml',docs:1,text:J(D.head.cluster)+J(D.cluster_doc)}];
 D.namespaces.forEach(function(n){if(!ck[n.ns])return;
 var en=psEnabled(D,n,sel);if(!en.length)return;
-var ex=n.excl.filter(function(x){return en.indexOf(x.type)>=0});
+var ex=n.excl.filter(function(x){return en.indexOf(x.type)>=0&&!(D.jvm_on&&x.g&&D.jvm_on[x.g])});
 var head=J(D.head.nsfile).split('__NSNAME__').join(n.ns).split('__TYPES__').join(en.join(', ')).split('__NEX__').join(String(ex.length));
 var doc=J(D.ns_head).split('__NS__').join(n.ns_q)+en.map(function(t){return J(D.type_block[t])}).join('');
 if(hpa&&n.hpa_n&&hon[n.ns]){head+=J(D.head[opts?'hpa_on':'hpa_off']).split('__NHPA__').join(psPl(n.hpa_n,'workload')+' with a pod CPU/memory HPA');if(opts)doc+=psHpa(opts)}
@@ -490,7 +637,7 @@ function wticked(){return wck.filter(function(c){return c.checked&&vis(c)}).map(
 function m(v){return '$'+Math.round(v).toLocaleString('en-US')}
 function pl(n,w){return n+' '+w+(n===1?'':'s')}
 var last=null,inview={};
-function key(kind){return (kind==='wl'?'wl|'+sel().join(',')+'|'+wticked().join(','):'ns|'+sel().join(',')+'|'+ticked().join(','))+'|hpa:'+JSON.stringify(hpaArg())}
+function key(kind){return ('jvm:'+JSON.stringify(D.jvm_on)+'|')+(kind==='wl'?'wl|'+sel().join(',')+'|'+wticked().join(','):'ns|'+sel().join(',')+'|'+ticked().join(','))+'|hpa:'+JSON.stringify(hpaArg())}
 // Generated output: one rollup per CRD type, each with its own files, download and stale flag. A type
 // appears once something generates it; KINDS fixes the order and the titles for the ones to come.
 var OUT={},KINDS=[['wl','Pod automation - workload CRDs'],['ns','Pod automation - namespace CRDs'],['hpa','HPA automation'],
@@ -654,13 +801,32 @@ function loadHistory(){var L=document.getElementById('crdlist');if(!H||!L)return
    s.slice(0,3).forEach(function(x){setRow(x,list)});
    if(s.length>3){var more=mkBtn('Show all '+s.length,function(){list.textContent='';s.forEach(function(x){setRow(x,list)});more.remove()});d.appendChild(more)}
    L.appendChild(d)})},function(e){L.textContent='';L.appendChild(mk('p','warn','Could not load the CRD history: '+e.message))})}
+// JVM workloads: unticked groups are held out (a Disabled config each); ticked groups are left out of the files.
+var JV=[].slice.call(document.querySelectorAll('input.jvmck'));
+function jvmSync(){D.jvm_on={};JV.forEach(function(c){if(c.checked)D.jvm_on[c.value]=1});
+ var js=document.getElementById('jvmstate');if(js){var en=JV.filter(function(c){return !c.disabled}),n=en.filter(function(c){return c.checked}).length;js.textContent=n?(n+' of '+en.length+' held-out JVM workload groups will be automated: no Disabled config is written for them.'):'All '+en.length+' held-out JVM workload groups stay held out: each gets a Disabled config.'}
+ if(typeof cwRender==='function')cwRender();stale()}
+D.jvm_on={};JV.forEach(function(c){c.addEventListener('change',jvmSync)});
+// Cluster-wide CRD: the hpa line is the Enabled block once both prerequisites are ticked, else a Disabled stub.
+function cwRender(){var el=document.getElementById('cwyaml');if(!el)return;
+ var ready=!!(HP.agent&&HP.agent.checked&&HP.exporter&&HP.exporter.checked),o=ready?hpaOpts():null,NL=String.fromCharCode(10);
+ var hp=o?psHpa(o).replace(/\\n$/,'').split(NL):D.cw_stub;
+ var out=[];D.cw_lines.forEach(function(l){if(l==='__HPA__')hp.forEach(function(h){out.push(h)});else out.push(l)});
+ D.cw_jvm.forEach(function(j){if(!D.jvm_on[j.g])j.lines.forEach(function(l){out.push(l)})});
+ el.textContent=out.join(NL);
+ var st=document.getElementById('cwstate');if(st)st.textContent=o?'HPA automation is Enabled in this file (both prerequisites ticked).':'HPA automation is Disabled in this file until the agent and exporter prerequisites are ticked above.'}
+var cwb=document.getElementById('cwcopy');if(cwb){cwb.addEventListener('click',function(){var t=document.getElementById('cwyaml').textContent;if(navigator.clipboard)navigator.clipboard.writeText(t)});
+ document.getElementById('cwdl').addEventListener('click',function(){var t=document.getElementById('cwyaml').textContent,a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([t],{type:'text/yaml'}));a.download=D.slug+'-cluster-wide-automation-config.yaml';a.click()});
+ [HP.agent,HP.exporter].concat([].slice.call(document.querySelectorAll('input.hpain'))).forEach(function(x){if(x)x.addEventListener('change',cwRender)});cwRender()}
+jvmSync();
 loadHistory();
 apply()})()"""
 
 # Sections roll up via JS_COLLAPSE, which runs after JS_RESIZE (and after JS_UI has counted every row)
 # so column widths are measured while everything is still visible. Printing opens the wave groups too:
 # a closed <details> prints as its summary line only.
-JS_PRINT = """addEventListener('beforeprint',function(){document.querySelectorAll('details.wgrp,details.hparoll,details.hpascript,details.outgrp').forEach(function(d){d.open=true})})"""
+JS_PRINT = """addEventListener('beforeprint',function(){document.querySelectorAll('details.wgrp,details.hparoll,details.hpascript,details.outgrp,details.cwdoc').forEach(function(d){d.open=true})})"""
 
 POV_CSS = """.pd{position:relative;display:inline-block}
 .ctl .cfg{font:inherit;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}
@@ -925,6 +1091,8 @@ def render_pov_html(cfg, f):
         P.append(_wave_groups(rows))
         P.append(_ns_section(pv, namespaces, {r["ns"] for r in rows}))
         P.append(_hpa_section(f, pv, namespaces))
+        P.append(_jvm_section(f, pv, namespaces))
+        P.append(_cluster_crd_section(f, pv, namespaces))
         # Its own top-level heading so it rolls up like every section and is never hidden inside
         # another one; hidden until something is generated, then opened.
         P.append("<h2 id=outtitle hidden>Generated CRDs</h2><div id=out hidden>"

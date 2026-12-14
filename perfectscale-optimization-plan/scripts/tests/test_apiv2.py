@@ -147,7 +147,7 @@ class HpaAutomation(unittest.TestCase):
         L = self.prod["lanes"]["controller"]
         pc = Plan(self.cfg, self.F)
         base = L["pot_eligible"] if L["pot_eligible"] is not None else L["pot"]
-        self.assertEqual(pc.pot_ctl(self.prod)[0], base)                    # nothing subtracted for HPAs any more
+        self.assertEqual(pc.pot_ctl(self.prod)[0], base - pc.jvm_held(self.prod)[0])   # nothing subtracted for HPAs; only declared JVM workloads are held out
         self.assertNotIn("hpa_hold", by)
         waves = [x for x in self.S["actions"] if x["key"] in ("automation_proof", "automation_w2", "automation_w3")]
         self.assertTrue(any("HPA automation" in " ".join(w["steps"]) for w in waves))
@@ -186,7 +186,7 @@ class HpaAutomation(unittest.TestCase):
         on = pov.bundle_ns("prod-a", "2026-11-20", nss, [self.NS], types, hpa={"on": [self.NS], "opts": opts})[1][2]
         self.assertIn(f"# HPA automation: Enabled for {n['hpa']['n']} workload", on)
         doc = on.split("kind: NamespaceAutomationConfig", 1)[1].split("\n---", 1)[0]
-        for line in ('    hpa:', '      operational:', '        automationMode: "Enabled"  # PerfectScale HPA automation',
+        for line in ('    hpa:', '      operational:', '        automationMode: Enabled  # PerfectScale HPA automation',
                      '          minReplicas:', '            min: 2  # lowest minReplicas PerfectScale writes', '            max: 5',
                      '          cpuTrigger:', '            min: 80  # lowest CPU trigger (%) it writes', '            max: 150',
                      '          memoryTrigger:'):
@@ -203,7 +203,7 @@ class HpaAutomation(unittest.TestCase):
         self.assertEqual(d["spec"]["automation"]["hpa"]["operational"]["restrictions"]["cpuTrigger"], {"enabled": True, "min": 80, "max": 150})
 
     def test_cluster_prerequisite_keeps_hpa_automation_off_at_cluster_scope(self):
-        self.assertIn('    hpa:\n      operational:\n        automationMode: "Disabled"\n', pov.cluster_doc())
+        self.assertIn('    hpa:\n      operational:\n        automationMode: Disabled\n', pov.cluster_doc())
 
     def test_workload_files_get_the_block_for_hpa_rows_only(self):
         rows = self.prod["pov"]["rows"]
@@ -399,7 +399,7 @@ class Enriched(unittest.TestCase):
         self.assertIn("api-0", {i["name"] for i in ns["hpa"]["items"]})
         on = pov.bundle_ns("prod-a", "2026-11-20", nss, ["payments"], ["Deployment"], hpa={"on": ["payments"], "opts": pov.HPA_DEFAULTS})[1][2]
         self.assertIn("# HPA automation: Enabled for 1 workload with a pod CPU/memory HPA", on)
-        self.assertIn('    hpa:\n      operational:\n        automationMode: "Enabled"', on)
+        self.assertIn('    hpa:\n      operational:\n        automationMode: Enabled', on)
         off = pov.bundle_ns("prod-a", "2026-11-20", nss, ["payments"], ["Deployment"], hpa={"on": ["payments"], "opts": None})[1][2]
         self.assertIn("# HPA automation: not included for 1 workload", off)
         self.assertNotIn("    hpa:", off)

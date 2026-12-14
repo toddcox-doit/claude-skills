@@ -84,3 +84,13 @@ realistic and maximum), Not supported (above maximum). Each row's sentence says
 exactly what the goal would take, such as "every right-sizing recommendation
 and 56% of node idle". `verify` recomputes the numbers and verdicts from the
 facts. Logic: `psplan/goal.py`.
+
+## `jvm_automate`
+
+List of exact workload names (for example `["trino-worker"]`) among the workloads matched by `jvm_patterns`
+that the customer has decided to automate, with their owners moving the heap setting alongside the memory
+request. Default `[]`: every declared JVM workload is held out. A listed name returns to the automation
+waves (its savings leave the manual heap-aware action), its Disabled config is no longer written, and the
+kickoff page shows its group ticked and locked as "Automated (customer decision)". Set it only after that
+conversation, then re-run; the kickoff page's per-group checkboxes change the generated YAML only.
+

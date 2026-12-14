@@ -320,7 +320,8 @@ class T(unittest.TestCase):
         for a in unblockers:
             # money() must never surface released_value as this row's own dollar figure
             self.assertEqual(render.money(a), "—")
-            tag = f"releases {usd(a['released_value'])}/mo"
+            infra = a.get("fit") == "InfraFit"
+            tag = "unblocker; node-bill savings not computed" if infra else f"releases {usd(a['released_value'])}/mo"
             self.assertIn(tag, md)
             self.assertIn(tag, h)
 
@@ -857,6 +858,8 @@ class T(unittest.TestCase):
         for f in self.F:
             if f["name"] in cluster_names:
                 for c in f["controllers"]:
+                    if Plan(self.cfg, self.F).is_jvm(c):   # declared JVM workloads are held out of the waves
+                        continue
                     agg[c["ns"]] += c["pot"] or 0
         tot = sum(v for v in agg.values() if v > 0)
         return [(ns, v) for ns, v in agg.most_common(3) if v >= 1], tot
@@ -1011,3 +1014,24 @@ class T(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class JvmAutomateDecision(T):
+    """The plan's dollars follow the customer's decision on declared JVM workloads."""
+
+    def test_opting_in_moves_the_money_from_manual_to_the_waves(self):
+        import copy
+        names = sorted({x for f in self.F for x in (f.get("jvm") or {}).get("names", [])})
+        self.assertTrue(names, "fixture declares JVM workloads")
+        held = self.by["jvm_rightsize"]["savings_monthly_usd"]
+        wave = sum(a["savings_monthly_usd"] or 0 for a in self.S["actions"] if a["key"] in ("automation_proof", "automation_w2", "automation_w3", "automation_pilot"))
+        cfg2 = copy.deepcopy(self.cfg)
+        cfg2["jvm_automate"] = names
+        F2 = model.load_all(cfg2, parallel=False)
+        S2 = Plan(cfg2, F2).build()
+        by2 = {a["key"]: a for a in S2["actions"]}
+        wave2 = sum(a["savings_monthly_usd"] or 0 for a in S2["actions"] if a["key"] in ("automation_proof", "automation_w2", "automation_w3", "automation_pilot"))
+        self.assertLess(by2["jvm_rightsize"]["savings_monthly_usd"], held)
+        self.assertGreater(wave2, wave)
+        self.assertAlmostEqual(S2["totals"]["achievable_now_monthly"], self.S["totals"]["achievable_now_monthly"], delta=2)
+

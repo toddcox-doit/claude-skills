@@ -19,7 +19,7 @@ from .util import cores, gib, human_list, pct, plural, roi_score, round_half_up,
 
 TIERS = ["XS", "S", "M", "L"]
 # Which PerfectScale product a recommendation comes from. PodFit = workload requests/automation; InfraFit = node pools and what blocks node scale-down.
-FIT = {"automation_proof": "PodFit", "automation_w2": "PodFit", "automation_w3": "PodFit", "memory_limits": "PodFit", "oom_fix": "PodFit", "job_grouping": "PodFit",
+FIT = {"automation_pilot": "PodFit", "automation_proof": "PodFit", "automation_w2": "PodFit", "automation_w3": "PodFit", "memory_limits": "PodFit", "oom_fix": "PodFit", "job_grouping": "PodFit",
        "replicated_grouping": "PodFit",
        "job_rightsize": "PodFit", "stateful_manual": "PodFit", "heldout_manual": "PodFit", "underprov_other": "PodFit", "headroom_policy": "PodFit", "default_policy": "PodFit",
        "policy_underprotected": "PodFit", "policy_overprotected": "PodFit",
@@ -28,7 +28,7 @@ FIT = {"automation_proof": "PodFit", "automation_w2": "PodFit", "automation_w3":
        "pool_flex": "InfraFit", "autoscaler_labels": "InfraFit", "jvm_rightsize": "PodFit", "pool_karpenter_tuning": "InfraFit",
        "binpacking": "InfraFit", "hpa_automation": "PodFit"}
 # What an action is about, for the reader: the plan's Actions table filters on this.
-TOPIC = {"automation_proof": "Automation", "automation_w2": "Automation", "automation_w3": "Automation", "default_policy": "Automation", "hpa_automation": "Automation",
+TOPIC = {"automation_pilot": "Automation", "automation_proof": "Automation", "automation_w2": "Automation", "automation_w3": "Automation", "default_policy": "Automation", "hpa_automation": "Automation",
          "replicated_grouping": "Automation", "job_grouping": "Automation",
          "job_rightsize": "Right-sizing", "stateful_manual": "Right-sizing", "heldout_manual": "Right-sizing", "jvm_rightsize": "Right-sizing",
          "oom_fix": "Resiliency", "underprov_other": "Resiliency", "memory_limits": "Resiliency",
@@ -278,6 +278,8 @@ class Plan:
             for c in f["controllers"]:
                 if hpa_only and c.get("hpa") != "pod_resource":
                     continue
+                if self.is_jvm(c):
+                    continue   # declared JVM workloads are held out of automation: their value is not in these waves
                 agg[c["ns"]] += c["pot"] or 0          # already scaled to the 30-day run-rate
         tot = sum(v for v in agg.values() if v > 0)
         top = [(ns, v) for ns, v in agg.most_common(k) if v >= 1]
@@ -302,7 +304,25 @@ class Plan:
         r_hpa_automation), as PerfectScale's own guidance is to right-size first, then keep the HPA
         aligned - not to hold them back."""
         L = f["lanes"]["controller"]
-        return (L["pot_eligible"], L["pot_eligible_o"]) if L["pot_eligible"] is not None else (L["pot"], L["pot_o"])
+        p, o = (L["pot_eligible"], L["pot_eligible_o"]) if L["pot_eligible"] is not None else (L["pot"], L["pot_o"])
+        jp, jo = self.jvm_held(f)
+        return max(p - jp, 0), max(o - jo, 0)
+
+    def is_jvm(self, c):
+        pats = self.cfg.get("jvm_patterns")
+        return bool(pats and c["name"] not in set(self.cfg.get("jvm_automate") or ())
+                    and re.search("|".join(pats), c["name"] + " " + c["ns"], re.I))
+
+    def jvm_held(self, f):
+        """Managed-runtime (JVM) workloads the tenant declared are held out of automation: their savings
+        are claimed by the manual heap-aware action, not the automation waves. (0, 0) when none declared."""
+        j = f.get("jvm") or {}
+        if not (self.cfg.get("jvm_patterns") and j.get("n")):
+            return 0, 0
+        return j.get("pot_in_automation", 0), j.get("pot_in_automation_o", 0)
+
+    def pilot_is_jvm(self, pilot):
+        return bool(pilot and self.is_jvm(pilot))
 
     def n_ctl(self, f):
         return f["lanes"]["controller"]["n"]
@@ -338,28 +358,66 @@ class Plan:
         hpa_n = sum(f["lanes"]["controller"].get("n_hpa", 0) for f in self.F)
         hpa_step = (f"Switch on PerfectScale's HPA automation in the same configs for the {hpa_n} workloads whose HPA scales on pod CPU or memory, "
                     "so their triggers and minReplicas stay aligned as requests shrink (see the HPA automation action)." if hpa_n else None)
+        esc_proof = esc_unconf
+        pilot = None
+        if not proven:
+            want = (self.cfg.get("pilot_workload") or "").strip()
+            cands = [c for c in proof["controllers"] if c["type"] == "Deployment" and c.get("hpa") in (None, "none") and c["pot"] > 0]
+            pilot = next((c for c in cands if c["name"] == want), None) if want else (cands[0] if cands else None)
         if proven:
             a = proof["audit"]
             ptitle = f"Widen automation beyond {proof['name']}, where it has already run"
             pev = (f"Automation has already run on {proof['name']}: {a['n']} actions" + (f", {pct(a['inplace'], a['n'])} of them in-place resizes" if a["inplace"] else "") +
                    f". That is the proof cluster - the remaining work is widening it, not switching it on.")
         else:
-            ptitle = f"Confirm automation is on, then enable it on {proof['name']}'s long-running controllers"
+            ptitle = (f"Widen automation to {proof['name']}'s long-running controllers once the pilot has run clean" if pilot
+                      else f"Install the automation agent, then enable automation on {proof['name']}'s long-running controllers")
             pev = (f"The automation audit log is empty on every cluster in scope and the oldest has {self.window:.0f} days of history, so nothing has run yet. "
+                   + ("The pilot ahead of this action covers the agent install and approvals. " if pilot else
+                      "The API does not show whether the automation agent is installed, so treat installation as a step to confirm, not a toggle "
+                      "(inferred - cause not confirmed). ") +
                    f"{proof['name']} is the lowest-risk place to prove the loop" + (" (non-production by name)" if re.search("|".join(self.cfg['nonprod_patterns']), proof['name'], re.I) else " (smallest by cost)") + ".")
+            esc_proof = esc_unconf + ([] if pilot else ["the automation agent is probably not installed yet (inferred - cause not confirmed), so installation and approval come first"])
         p_pot, p_obs = self.pot_ctl(proof)
-        top = [c["name"] for c in proof["controllers"][:3]]
+        top = [c["name"] for c in proof["controllers"] if not self.is_jvm(c)][:3]
         p_tsuf, p_ssuf, p_ev, p_step = self.ns_texts([proof])
+        if not proven:
+            pend = proof.get("pending_pods") or []
+            if pilot:
+                pend_txt = (f"{proof['name']} has Pending pods for {human_list([x['workload'] for x in pend[:3]])}; find out why before widening beyond the pilot."
+                            if pend else "Check the cluster for Pending pods before widening beyond the pilot.")
+                tp, rp = effort("S", ["needs the customer's approval of application checks and a maintenance window, and the automation agent installed first (inferred - cause not confirmed)"])
+                self.add("automation_pilot", action_type="automation_enable_policy",
+                         title=f"Pilot automation on one workload, {pilot['name']}, on {proof['name']}", cluster=proof["name"],
+                         scope=f"1 controller ({pilot['name']} in {pilot['ns']}); every other workload stays disabled",
+                         savings_monthly_usd=pilot["pot"], obs=pilot["pot_o"], savings_basis="achievable_now", confidence="medium", lane="toggle",
+                         gated_on_automation=True, effort_tier=tp, effort_rationale=rp, change_risk="low", owner_role="ps-admin", phase=1, _uids=[proof["uid"]],
+                         steps=[f"Confirm {pilot['name']} has no HPA, is Running, and has no eviction blockers.",
+                                *([f"{pilot['name']} is a declared JVM workload, held out of the cluster-wide configs. This pilot opts it in alone: have its owner move the heap setting with the memory request in the same change."] if self.pilot_is_jvm(pilot) else []),
+                                "Ask the customer to approve application checks and a maintenance window.",
+                                f"Install the automation agent through PerfectScale's automation setup on {proof['name']}. The API cannot show whether it is installed.",
+                                f"Enable automation on {pilot['name']} only. Keep the balanced policy and leave all other workloads disabled until validated.",
+                                pend_txt,
+                                "Verify: a new audit-log entry appears within 24h and shows an in-place resize, not an eviction."],
+                         verification="One audit-log entry on the pilot within 24h; in-place resize, not eviction; pod healthy afterwards",
+                         evidence=f"{pilot['name']} is the largest long-running Deployment without an HPA on {proof['name']}: {usd(pilot['pot'])}/mo. "
+                                  "The pilot proves the install and the loop on one workload before the cluster-wide step. "
+                                  "Pilot size is small by design; the larger figure is the widening action's.")
+        self._pilot_jvm = self.pilot_is_jvm(pilot)
+        if pilot and not self._pilot_jvm:
+            p_pot, p_obs = max(p_pot - pilot['pot'], 0), max(p_obs - pilot['pot_o'], 0)  # the pilot's own dollars are in its action
         pa = self.add("automation_proof", action_type="automation_enable_policy", title=ptitle + p_tsuf, cluster=proof["name"],
                       scope=f"{self.n_ctl(proof)} long-running controllers{p_ssuf}; managed add-ons"  + " held out",
                       savings_monthly_usd=p_pot, obs=p_obs, savings_basis="achievable_now", confidence=conf, lane="toggle", gated_on_automation=True,
-                      effort_tier=effort("XS", esc_unconf)[0], effort_rationale=effort("XS", esc_unconf)[1],
-                      change_risk="low", owner_role="ps-admin", phase=1, _uids=[proof["uid"]],
+                      effort_tier=effort("XS", esc_proof)[0], effort_rationale=effort("XS", esc_proof)[1],
+                      change_risk="low", owner_role="ps-admin", phase=1 if proven else 2, _uids=[proof["uid"]],
+                      depends_on=([] if proven else (["automation_pilot"] if pilot else [])),
                       owner_hint=[], steps=[x for x in [
-                          f"Open the Automation page for {proof['name']}. If it offers settings, automation is available and this is a toggle; if it offers 'Request Access', that is the first thing to resolve.",
+                          (f"Start only once the pilot on {pilot['name']} has run clean for one optimization window." if pilot else
+                           f"Open the Automation page for {proof['name']}. If it offers settings, automation is available and this is a toggle; if it offers 'Request Access', that is the first thing to resolve."),
                           p_step,
                           hold_txt,
-                          hpa_step if proof["lanes"]["controller"].get("n_hpa") else None,
+                          (hpa_step.replace(f"for the {hpa_n} workloads", f"for the {proof['lanes']['controller']['n_hpa']} workloads") if hpa_step and proof["lanes"]["controller"].get("n_hpa") else None),
                           f"Enable automation on two or three low-risk controllers first - {human_list(top)}." if top else "Enable automation on two or three low-risk controllers first.",
                           "Let one full optimization window run, then widen to the rest of the cluster's controllers.",
                           "Verify: a new entry appears in the automation audit log within 24h, and it shows in-place resizes rather than evictions."] if x],
@@ -460,6 +518,7 @@ class Plan:
                         "(minReplicas floor 2, CPU and memory trigger floor 80% by default) once the prerequisites are ticked.",
                         "Before widening, read the HPA tab in PodFit for these workloads: it shows the exact minReplicas and triggers PerfectScale will write, "
                         "including the minReplicas changes the public API cannot show.",
+                        "Review each workload's CPU-utilization target and peak-based CPU floor before enabling, and keep HPA workloads out of the first pilot: expect little direct saving from the HPA step itself, since it is about keeping triggers right.",
                         "Leave maxReplicas and scaling behaviour with the owners: PerfectScale never changes them. A workload that stays at maxReplicas is a scaling question, not a sizing one.",
                         "Verify: kubectl describe hpa shows HpaAutomationApplied events, and replica counts follow load after the new requests roll out."],
                  verification="HpaAutomationApplied events on the HPAs; replica counts follow load after the new requests",
@@ -861,23 +920,28 @@ class Plan:
         oom = sum(f["jvm"]["oom"] for f in fs)
         names = human_list(sorted({x for f in fs for x in f["jvm"]["names"]})[:4])
         t, r = effort("M", ["raised one tier because the runtime sets its own memory, so each change is two changes"])
+        held = bool(self.cfg.get("jvm_patterns"))
+        pa = next((a for a in self.A if a["key"] == "automation_pilot"), None)
+        pilot_jvm = sum(a["savings_monthly_usd"] or 0 for a in [pa] if pa and getattr(self, '_pilot_jvm', False))
+        jv_claim = max(inaut - pilot_jvm, 0) if held else 0
         self.add("jvm_rightsize", action_type="rightsize_runtime_managed",
                  title=f"Right-size the {n} managed-runtime workloads with their heap settings, not alone",
                  cluster=self.names(fs), scope=f"{n} workloads ({names})",
-                 savings_monthly_usd=0, savings_basis="achievable_now", confidence="medium",
+                 savings_monthly_usd=jv_claim, savings_basis="achievable_now", confidence="medium",
                  effort_tier=t, effort_rationale=r, change_risk="high", owner_role="app-team", phase=2, lane="manual",
                  _uids=sorted({f["uid"] for f in fs}),
                  steps=[f"Confirm the set: {n} workloads you identified as running on a managed runtime, carrying {usd(pot)}/mo of PerfectScale recommendations"
-                        + (f", of which {usd(inaut)}/mo sits in the automation ask" if inaut else "") + ".",
+                        + (f", of which {usd(inaut)}/mo is held out of the automation waves and claimed here" if held and inaut else
+                           f", of which {usd(inaut)}/mo sits in the automation ask" if inaut else "") + ".",
                         "Lower the memory request and the runtime's own heap setting in the same change. A container limit the runtime does not read is not a limit it will respect, and a request cut on its own ends in an OOMKill rather than a saving.",
                         "Prefer a percentage-of-container setting over a fixed heap size, so the two cannot drift apart again.",
                         "Treat CPU separately and gently: these runtimes compile as they warm up, so an aggressive trim shows up as slow starts and deploy-time latency, not as steady-state error.",
                         "Give each change a longer settling window than the rest of the plan before judging it."],
                  verification="Waste falls on these workloads with no new OOM or restart indicators after 14 days",
                  evidence=(f"{n} workloads ({usd(pot)}/mo of recommendations" + (f", {oom} already OOM-flagged" if oom else "") + ") run on a runtime that "
-                           "manages its own memory. The dollar figure is deliberately not claimed here: it is already counted in the lane each workload "
-                           "belongs to, and this action changes how those changes are made rather than adding new savings. "
-                           "Membership is declared by you, not inferred - the API exposes no runtime or image."))
+                           "manages its own memory. " + (f"They are held out of the automation waves, so the {usd(jv_claim)}/mo that would have been automated is claimed here, as manual work, and nowhere else. " if jv_claim else "The dollar figure is deliberately not claimed here: it is already counted in the lane each workload belongs to, and this action changes how those changes are made rather than adding new savings. ") + ""
+                           + (f" {plural(sum(f['jvm'].get('auto_n', 0) for f in fs), 'workload')} ({usd(sum(f['jvm'].get('auto_pot', 0) for f in fs))}/mo) the customer chose to automate stay in the automation waves, with their owners moving the heap setting alongside the request." if any(f["jvm"].get("auto_n") for f in fs) else "")
+                           + " Membership is declared by you, not inferred - the API exposes no runtime or image."))
 
     # ---- node pools
     def r_pool_actions(self):
@@ -1399,7 +1463,15 @@ class Plan:
         held = sum(f["lanes"]["managed"]["pot"] for f in self.F)
         confs = collections.Counter(a["confidence"] for a in A)
         first = [a for a in A if a["phase"] == 1]
-        first_moves = sorted(first, key=lambda a: (0 if a["is_unblocker"] else 1, 0 if a["change_risk"] == "critical" else 1, -(a["released_value"] or a["savings_monthly_usd"] or 0)))[:3]
+        ranked = sorted(first, key=lambda a: (0 if a["is_unblocker"] else 1, 0 if a["change_risk"] == "critical" else 1, -(a["released_value"] or a["savings_monthly_usd"] or 0)))
+        first_moves = []
+        for a in ranked:  # an action never leads the list without the Phase 1 action it depends on
+            for d in [by[x] for x in (a.get("depends_on") or []) if x in by and by[x] in first] + [a]:
+                if d not in first_moves:
+                    first_moves.append(d)
+            if len(first_moves) >= 3:
+                break
+        first_moves = first_moves[:3]
         adoption = self.adoption(A, tot, rng)
         return {
             "adoption": adoption, "fit_split": self.fit_split(A),
@@ -1538,8 +1610,8 @@ class Plan:
         def add(text, usd, kind="saving", note=""):
             D.append({"text": text, "usd": round(usd), "kind": kind, "note": note})
         if "automation_proof" in by_key:
-            add("Is automation enabled for the clusters in scope, and who can switch it on? " + ("The audit log is empty everywhere. " if not any(f["audit"]["n"] for f in self.F) else "") + "If the Automation page offers 'Request Access', that is the gate.",
-                val(["automation_proof", "automation_w2", "automation_w3"]))
+            add("Is automation enabled and the automation agent installed on the clusters in scope, and who can switch it on? " + ("The audit log is empty everywhere. " if not any(f["audit"]["n"] for f in self.F) else "") + "If the Automation page offers 'Request Access', that is the gate.",
+                val(["automation_pilot", "automation_proof", "automation_w2", "automation_w3"]))
         if "hpa_automation" in by_key:
             h = by_key["hpa_automation"]
             add(f"Can PerfectScale manage the HPAs on {h['scope']}? HPA automation needs the automation agent v1.0.71 or later and the exporter v1.1.28 or later.",
@@ -1561,6 +1633,12 @@ class Plan:
             add("Is the headroom-style optimization policy deliberate, or inherited? It lowers the savings ceiling and inflates recommended requests.", 0, "saving", "changes what is computed, not a new saving")
         if "stateful_manual" in by_key or "heldout_manual" in by_key:
             add("The workloads kept out of automation - is that permanent, or revisitable once the automation record is re-established?", val(["stateful_manual", "heldout_manual"]))
+        if "jvm_rightsize" in by_key and self.cfg.get("jvm_patterns"):
+            jn = sum(f["jvm"]["n"] for f in self.F if f.get("jvm"))
+            jnames = human_list(sorted({x for f in self.F for x in (f.get("jvm") or {}).get("names", [])})[:4])
+            add(f"The {jn} managed-runtime (JVM) workloads ({jnames}): keep them manual, or automate them with their owners moving the heap setting together with the memory request? "
+                "They are held out by default; the POV kickoff page has a checkbox per workload group that adds or removes each from the generated CRDs.",
+                val(["jvm_rightsize"]), "saving", "held out until the owners agree")
         if self.early:
             add(f"Is a {self.window:.0f}-day window representative? Batch and delivery cycles can swing load. If month-end or delivery weeks look very different, the run-rate figures here will move - which is the reason to revisit them {self.revisit_phrase()}.", 0, "saving", "affects every figure")
             for c, s in self.trends.items():

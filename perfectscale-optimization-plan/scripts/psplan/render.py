@@ -77,6 +77,8 @@ def unblock_note(a):
     value elsewhere). Callers must place this away from the dollar/Value column --
     e.g. appended to the title cell or as separate prose -- per plan-voice.md."""
     if not a.get("savings_monthly_usd") and a.get("released_value"):
+        if a.get("fit") == "InfraFit":
+            return "unblocker; node-bill savings not computed"
         return f"unblocker, releases {usd(a['released_value'])}/mo"
     return ""
 
