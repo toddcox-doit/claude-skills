@@ -103,6 +103,10 @@ function move(a) {
           'Led by ' + who + ', ' + (EFFORT[a.effort_tier] || 'a few weeks') + ' of work, ' + cost + '.'];
 }
 
+const ran = S.automation_ran || [];
+const ranNames = ran.length === 1 ? ran[0].name
+  : ran.slice(0, -1).map(r => r.name).join(', ') + ' and ' + (ran.length ? ran[ran.length - 1].name : '');
+
 const C = {
   title: S.tenant + ': ' + usd(r100(annual)) + ' a year of addressable Kubernetes spend',
   meta: 'Executive summary  |  ' + nClusters + ' clusters  |  ' + daysLabel +
@@ -112,7 +116,16 @@ const C = {
   askLabel: 'The decision',
   // When automation-gated money sits on workloads whose HPA scales on pod CPU/memory, the decision
   // is pod automation with PerfectScale's HPA automation alongside, and the summary says so.
-  ask: gated >= 50 && r100(hpaUsd) >= 100
+  // Automation already running somewhere (its audit log has entries): the decision is to widen it.
+  ask: ran.length
+    ? (ran.length === nClusters
+        ? 'Approve widening PerfectScale automation on ' + ranNames + ', where it already runs'
+        : 'Approve widening PerfectScale automation beyond ' + ranNames + ', where it already runs, to the other ' +
+          (nClusters - ran.length === 1 ? 'cluster' : (nClusters - ran.length) + ' clusters'))
+      + (r100(hpaUsd) >= 100 ? ', with HPA automation alongside' : '') + ': ' + usd(r100(gatedUsd)) +
+      ' a month of the savings below waits on it' +
+      (r100(hpaUsd) >= 100 ? ', ' + usd(r100(hpaUsd)) + ' of that on workloads whose HPAs scale on CPU or memory.' : '.')
+    : gated >= 50 && r100(hpaUsd) >= 100
     ? 'Approve switching PerfectScale automation on, starting with one non-production cluster, with HPA automation ' +
       'alongside: ' + usd(r100(gatedUsd)) + ' a month of the savings below waits on it, ' + usd(r100(hpaUsd)) +
       ' of that on workloads whose HPAs scale on CPU or memory.'
@@ -128,7 +141,10 @@ const C = {
     [usd(r100(T.achievable_now_monthly)) + ' a month that can be saved now', true],
     [' and a further ', false],
     [usd(r100(T.blocked_pending_monthly)) + ' a month held behind specific blockers', true],
-    ['. Nothing has been applied yet, so none of it has been realised.', false],
+    [ran.length
+      ? '. Automation already runs on ' + ranNames + ' (' + ran.reduce((n, r) => n + r.actions, 0).toLocaleString('en-US') +
+        ' automation actions in the window), so these figures are what is left to save there, not what it has already saved.'
+      : '. Nothing has been applied yet, so none of it has been realised.', false],
   ],
 
   cards: [

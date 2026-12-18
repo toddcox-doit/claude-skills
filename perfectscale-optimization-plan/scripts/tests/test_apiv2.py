@@ -178,6 +178,40 @@ class HpaAutomation(unittest.TestCase):
         t = out.read_text(encoding="utf-8")
         self.assertIn("with HPA automation alongside: $10,000 a month of the savings below waits on it, $8,000 of that on workloads whose HPAs scale on CPU or memory.", t)
         self.assertNotIn("pinned", t)
+        self.assertTrue(all(r["actions"] > 0 for r in self.S["automation_ran"]))
+
+    def test_exec_summary_says_widen_when_automation_already_runs(self):
+        """A cluster whose audit log has entries: the ask is to widen automation, and the lede says the
+        figures are what is left, never 'nothing has been applied'."""
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        import copy, subprocess
+        names = self.S["scope"]["cluster_names"]
+        S = copy.deepcopy(self.S)
+        S["automation_gated"].update(usd=10000, share=0.9, hpa_usd=8000)
+        S["automation_ran"] = [{"name": names[0], "actions": 1684}]
+        p = self._tmps[0] / "es2.json"; out = self._tmps[0] / "es2.html"
+        p.write_text(json.dumps(S))
+        r = subprocess.run([node, str(HERE.parent / "exec_summary.js"), str(p), str(out)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        t = out.read_text(encoding="utf-8")
+        self.assertNotIn("Nothing has been applied", t)
+        self.assertNotIn("starting with one non-production cluster", t)
+        if len(names) > 1:
+            self.assertIn(f"Approve widening PerfectScale automation beyond {names[0]}, where it already runs, to the other", t)
+        self.assertIn("with HPA automation alongside: $10,000 a month of the savings below waits on it, $8,000 of that", t)
+        self.assertIn(f"Automation already runs on {names[0]} (1,684 automation actions in the window)", t)
+        S["automation_ran"] = []
+        p.write_text(json.dumps(S))
+        subprocess.run([node, str(HERE.parent / "exec_summary.js"), str(p), str(out)], check=True, capture_output=True)
+        t = out.read_text(encoding="utf-8")
+        self.assertIn("Nothing has been applied yet", t)
+        self.assertIn("starting with one non-production cluster", t)
+        S["automation_ran"] = [{"name": n, "actions": 5} for n in names]
+        p.write_text(json.dumps(S))
+        subprocess.run([node, str(HERE.parent / "exec_summary.js"), str(p), str(out)], check=True, capture_output=True)
+        self.assertIn("Approve widening PerfectScale automation on ", out.read_text(encoding="utf-8"))
 
     # ---- CRDs
     def test_namespace_file_gets_the_hpa_block_only_when_ready_and_ticked(self):

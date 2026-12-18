@@ -1496,6 +1496,9 @@ class Plan:
                        "resiliency_range": {k: round(v) for k, v in rng.items()}},
             "observed": {"achievable_now": round(obs["achievable_now"]), "blocked_pending": round(obs["blocked_pending"]), "resiliency_likely": round(obs["resiliency_investment"])},
             "automation_gated": {"usd": round(gated), "share": (gated / ach) if ach else 0, "hpa_usd": round(gated_hpa)},
+            # Clusters whose automation audit log has entries in the window: automation is already running there,
+            # so the summary asks to widen it, not to switch it on, and says the figures are what remains.
+            "automation_ran": [{"name": f["name"], "actions": int(f["audit"]["n"])} for f in self.F if f["audit"]["n"] > 0],
             "achievable_by_lane": {k: round(v) for k, v in lanes.items()},
             "idle": {"total": round(self.total_idle), "node_cost": round(self.total_node_cost), "auto_provisioned": round(ap_idle), "claimed_long_lived": round(claimed_idle),
                      "unclaimed_other": round(self.total_idle - claimed_idle - ap_idle), "gpu": round(gpu_idle)},
