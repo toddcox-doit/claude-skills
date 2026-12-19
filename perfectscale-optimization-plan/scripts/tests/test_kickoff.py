@@ -442,7 +442,7 @@ class PageScriptNames(unittest.TestCase):
         import re
         sys.path.insert(0, str(HERE.parent))
         from psplan import pov
-        js = pov.JS_UI
+        js = pov.js_ui()
         funcs = set(re.findall(r"function\s+([A-Za-z_$][\w$]*)\s*\(", js))
         vars_ = set(re.findall(r"\bvar\s+([A-Za-z_$][\w$]*)", js)) | set(re.findall(r",\s*([A-Za-z_$][\w$]*)\s*=(?!=)", js))
         self.assertEqual(funcs & vars_, set())

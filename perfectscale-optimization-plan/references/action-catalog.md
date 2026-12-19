@@ -186,9 +186,13 @@ empty any one of them, so pod savings can stay on paper. PerfectScale's
 bin-packing automation (psc-autoscaler chart, `binpacking` block on the cluster
 and node-group automation configs) moves pods off underused nodes so the node
 autoscaler can remove them, inside safety rules: PDBs respected unless
-`pdbOverride` is enabled, `do-not-disrupt` / `safe-to-evict` annotations
-honoured, kube-system, GPU and emptyDir pods blockable, groups at minimum size
-skipped, protected-pod and excluded-node selectors. The engine emits one action
+`pdbOverride` is enabled, nodes skipped when a pod carries an annotation listed
+in `blockOnPodAnnotations`, kube-system, GPU and emptyDir pods blockable (all
+unblocked by PerfectScale's default), groups at minimum size skipped,
+protected-pod and excluded-node selectors. Bare pods are evicted, and deleted for
+good, unless `evictBarePods: false`. The POV kickoff page's node automation
+section generates the custom resources with conservative POV choices (the three
+blocks on, bare-pod eviction off, DryRun). The engine emits one action
 (`r_binpacking`) whenever long-lived pools carry idle worth a shrink action: a
 Phase 1 unblocker in DryRun that every `nodepool_shrink` action depends on, so its
 released value is their idle ceiling. It depends on the automation proof (the

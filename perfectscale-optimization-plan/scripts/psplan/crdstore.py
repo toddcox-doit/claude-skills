@@ -25,12 +25,12 @@ from pathlib import Path
 
 SLUG_RX = re.compile(r"^[a-z0-9][a-z0-9-]{0,80}$")
 ID_RX = re.compile(r"^\d{8}-\d{6}-(wl|ns)(-\d+)?$")
-NAME_RX = re.compile(r"^(?:[a-z0-9][a-z0-9-]{0,120}-cluster-automation-config\.yaml"
-                     r"|(?:namespaces|workloads)/[a-z0-9][a-z0-9._-]{0,250}\.yaml)$")
-KINDS = {"wl": "workload CRDs", "ns": "namespace CRDs"}
+NAME_RX = re.compile(r"^(?:[a-z0-9][a-z0-9-]{0,120}-cluster-(?:nodegroup-)?automation-config\.yaml"
+                     r"|(?:namespaces|workloads|nodegroups)/[a-z0-9][a-z0-9._-]{0,250}\.yaml)$")
+KINDS = {"wl": "workload CRDs", "ns": "namespace CRDs", "node": "node automation CRDs"}
 API = "apiVersion: perfectscale.io/v1"
 MAX_FILES, MAX_FILE, MAX_META = 5000, 256 * 1024, 16 * 1024
-SHARED = {"ClusterAutomationConfig"}          # one per cluster, shared by every set: never in a delete list
+SHARED = {"ClusterAutomationConfig", "ClusterNodeGroupAutomationConfig"}          # one per cluster, shared by every set: never in a delete list
 
 
 def objects(text):

@@ -240,6 +240,40 @@ def verify(cfg, S, facts, files):
                 ex = [x["doc"] for n in D.get("namespaces", []) for x in n["excl"]]
                 chk(all('      automationMode: "Disabled"' in d and not any("Enabled" in y for y in d) for d in ex),
                     f"{p.name}: every namespace exclusion is a Disabled workload config")
+                # Explicit exclusions: every row and every listed namespace (managed and held included) can be
+                # excluded, and what an exclusion writes is a Disabled config, never an enabling one.
+                xd = [r["wlx_doc"] for r in D["rows"]] + [D.get("nsx_doc") or []]
+                chk(all(any(y.startswith('      automationMode: "Disabled"') for y in d) and not any("Enabled" in y for y in d) for d in xd),
+                    f"{p.name}: every explicit exclusion is a Disabled config")
+                chk(t.count("class=wlx value=") == len(rows) and t.count("class=nsx value=") == len(model_ns),
+                    f"{p.name}: every ranked workload and every listed namespace has an Exclude box")
+                chk("id=zipone" in t and "function psMerge(" in t and "merged" in (D.get("merge") or {}),
+                    f"{p.name}: offers every generated set as one consolidated file")
+                # Node automation (nodeauto.py): the page's own defaults must generate CRD-valid files with
+                # nothing switched on cluster-wide, bin packing in DryRun, PDBs respected and ownerless
+                # pods kept; a node group on an unsupported autoscaler can never be ticked.
+                N = D.get("node")
+                chk(N is not None and "<h2>Node automation: bin packing and Karpenter</h2>" in t,
+                    f"{p.name}: carries the node automation section and its data")
+                if N and N["pools"]:
+                    from . import nodeauto
+                    nfiles = nodeauto.node_bundle(N, N["defaults"])
+                    txt = "".join(x[2] for x in nfiles)
+                    try:
+                        import yaml
+                        ndocs = [d for x in nfiles for d in yaml.safe_load_all(x[2]) if d]
+                        chk(all(not nodeauto.schema_errors(d) for d in ndocs),
+                            f"{p.name}: node automation files fit the psc-autoscaler CRDs")
+                    except ImportError:
+                        pass
+                    chk(re.search(r"(?m)^    binpacking:\n(?: *#.*\n)*      operational:\n        automationMode: Disabled$", nfiles[0][2]) is not None,
+                        f"{p.name}: bin packing is Disabled at cluster scope (only node groups with a file run it)")
+                    chk("          enabled: true\n" not in nfiles[0][2] and "evictBarePods: true" not in txt,
+                        f"{p.name}: node automation defaults respect PDBs and keep ownerless pods")
+                    chk("automationMode: Enabled  # drains" not in txt,
+                        f"{p.name}: bin packing starts in DryRun on every node group")
+                    chk(all(f"class=nbck value='{html.escape(x['id'])}' disabled" in t for x in N["pools"] if not x["supported"]),
+                        f"{p.name}: node groups on an unsupported autoscaler are detection only")
     # Savings goal vs data (psplan/goal.py): recomputed from the facts, not read back from the plan,
     # and the executive summary must show it when, and only when, a goal is configured.
     from . import goal as goalmod

@@ -290,9 +290,9 @@ class HpaAutomation(unittest.TestCase):
         self.assertIn(f"class=nstog aria-expanded=false>{self.NS}</button>", byns)
         self.assertRegex(byns, r"<tr class=nsdet data-for='h\d+' hidden>")
 
-        # Generated output: one rollup per CRD type, Karpenter and bin packing ready for when they exist.
+        # Generated output: one rollup per CRD type; bin packing and Karpenter share one node automation set.
         self.assertIn("<div id=outgroups></div>", t)
-        for title in ("Pod automation - workload CRDs", "Pod automation - namespace CRDs", "'hpa','HPA automation'", "'karpenter','Karpenter'", "'binpacking','Bin packing'"):
+        for title in ("Pod automation - workload CRDs", "Pod automation - namespace CRDs", "'hpa','HPA automation'", "'node','Node automation - bin packing and Karpenter'"):
             self.assertIn(title, t)
         self.assertLess(t.index("<h2>Namespace scope</h2>"), t.index("<h2>HPA automation</h2>"))
         ok, errs = verify.verify(self.cfg, self.S, self.F, files)

@@ -80,6 +80,10 @@ def _karp_vals(v):
 # `autoscaler_tune_karpenter` ("Karpenter NodePool: consolidationPolicy, consolidateAfter,
 # disruption.budgets, instance-type breadth" per action-catalog.md) - only the title/evidence
 # differ per kind, deliberately, rather than inventing one action_type per kind.
+# Recommendation kinds PerfectScale's Karpenter automation can apply itself, and the restriction that
+# allows it (nodeauto.REC_RESTR, repeated here so the plan does not import the page code).
+KARP_AUTO = {"consolidation_policy": "consolidationPolicy", "instance_family_modernization": "instance families",
+             "instance_generation_flexibility": "instance generations"}
 KARP_CHANGE_TEXT = {
     "consolidation_policy": lambda c: (f"consolidation policy from {_karp_vals(c['from'])} to {_karp_vals(c['to'])}",
                                         f"Change `spec.disruption.consolidationPolicy` from {_karp_vals(c['from'])} to {_karp_vals(c['to'])}."),
@@ -1064,21 +1068,26 @@ class Plan:
                  title=f"Turn on PerfectScale bin-packing so {who} can remove underused nodes",
                  cluster=self.names(fs), scope=f"{len(pools)} long-lived node pools with {usd(idle)}/mo of idle",
                  savings_monthly_usd=0, savings_basis="blocked_pending", confidence="medium", effort_tier=t,
-                 effort_rationale=r + "; two custom resources, run in DryRun before anything moves",
+                 effort_rationale=r + "; one cluster resource plus one per node group, run in DryRun before anything moves",
                  change_risk="medium", owner_role="platform", phase=1, lane="toggle", is_unblocker=True, depends_on=deps,
                  _uids=sorted({f["uid"] for f in fs}),
-                 steps=["Agree the safety settings with the platform owner: keep kube-system, GPU and emptyDir pods blocked, "
-                        "leave the PDB override off, and list any pods or node labels that must never move (protected pod "
-                        "selectors, excluded node selectors).",
-                        "Apply a ClusterNodeGroupAutomationConfig with `binpacking.operational.automationMode: DryRun` on "
-                        + self.names(fs) + ". It needs the PerfectScale automation agent the automation waves already rely on.",
-                        "Review a week of dry-run decisions: which nodes it would empty, which pods it would move, and what "
+                 steps=["Agree the safety settings with the platform owner. PerfectScale's own defaults leave kube-system, GPU "
+                        "and emptyDir pods unblocked and evict ownerless pods for good, so block those three and turn bare-pod "
+                        "eviction off for a POV; leave the PDB override off, and list any pods or node labels that must never "
+                        "move (protected pod selectors, excluded node selectors). The POV kickoff page's node automation "
+                        "section starts from these choices and generates the files.",
+                        "Apply one ClusterNodeGroupAutomationConfig on " + self.names(fs) + " carrying those safety settings, "
+                        "with bin packing Disabled at cluster scope, and a NodeGroupAutomationConfig per node group with "
+                        "`binpacking.operational.automationMode: DryRun`. It needs PerfectScale automation agent v1.0.77 or "
+                        "later.",
+                        "Review a week of dry-run decisions (`kubectl get nodeautomationstatuses`): which nodes it would empty, which pods it would move, and what "
                         "stopped it - PDBs, do-not-evict annotations" + (", node groups already at their minimum size" if ca else "")
                         + ". Those blockers are the scale-down actions in this plan"
                         + (f" ({human_list([b.replace('_', ' ') for b in blockers])})" if blockers else "") + ".",
-                        f"Enable it one node group at a time with a NodeGroupAutomationConfig, starting with `{top[1]['id']}` on "
+                        f"Switch node groups to Enabled one at a time, starting with `{top[1]['id']}` on "
                         f"{top[0]['name']} ({usd(top[1]['idle'])}/mo idle)."
-                        + (" On Karpenter, set `karpenter.doNotDisruptFor` so freshly packed nodes are not churned straight away." if karp else "")
+                        + (" On Karpenter, set `binpacking.karpenter.doNotDisruptFor` so Karpenter leaves a node alone while "
+                           "PerfectScale drains it." if karp else "")
                         + (" On the cluster autoscaler, check the pool minimum - a group held at its minimum is skipped." if ca else ""),
                         "Verify: node count on each enabled pool follows demand, its idle cost falls, and the unevictable-pod "
                         "list shrinks to what the blocker actions cover."],
@@ -1128,6 +1137,10 @@ class Plan:
                      _uids=[f["uid"]], _resource=p["id"],
                      steps=[f"Confirm the diff is still current: PerfectScale's Karpenter recommendation for `{p['id']}` reports {len(kc)} change{plural} - {human_list(titles)}."]
                            + step_lines
+                           + ([f"Or let PerfectScale's Karpenter automation apply {human_list(sorted(auto))} on this NodePool: tick it "
+                               "in the node automation section of the POV kickoff page, with the matching restriction, and "
+                               "apply the files it generates (agent v1.0.84+, exporter v1.1.31+, karpenter.sh/v1)."]
+                              if (auto := {KARP_AUTO[c["kind"]] for c in kc if c["kind"] in KARP_AUTO}) else [])
                            + [f"Apply the change{plural} to the `{p['id']}` NodePool custom resource in one commit through {self.gitops}.",
                               "Verify: PerfectScale's Karpenter recommendation for this NodePool shows has_changes = false on the next collection."],
                      verification="PerfectScale's Karpenter recommendation for this NodePool reports no further changes",

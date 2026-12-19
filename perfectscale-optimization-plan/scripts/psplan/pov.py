@@ -380,6 +380,32 @@ def file_heads(cluster, prepared):
                            "alone automates only this workload. With namespace configs applied as well, apply "
                            "this file after them: it replaces a namespace exclusion of the same name.")
                    + cost + tail),
+        "wlxfile": ("# PerfectScale automation - workload exclusion\n"
+                    "# Workload: __WLNAME__\n# Kind: __WLKIND__\n# Namespace: __WLNS__\n"
+                    "# Rank in the table: __WLRANK__\n" + gen
+                    + _para("Keeps this workload out of PerfectScale automation, whatever its namespace or the "
+                            "cluster config enables: workload settings take precedence over both. Delete this "
+                            "config to hand the workload back to them.")
+                    + tail),
+        "nsxfile": ("# PerfectScale automation - namespace exclusion\n# Namespace: __NSNAME__\n" + gen
+                    + _para("Turns PerfectScale automation off for every workload in this namespace, whatever the "
+                            "cluster config enables: namespace settings take precedence over the cluster's. A "
+                            "workload config in this namespace still takes precedence over this one, so do not "
+                            "also apply an enabling workload config here. Delete this config to hand the "
+                            "namespace back to the cluster settings.")
+                    + tail),
+        # The header of a consolidated file (merge_files): every file of a set, or of every set, as one.
+        "merged": ("# PerfectScale automation - __TITLE__, one file\n" + gen
+                   + "# Documents: __NDOCS__\n# Merged from: __NFILES__ files\n"
+                   + _para("The files this page generates, merged in apply order: cluster settings first, then "
+                           "namespaces, then workloads and node groups. Each document keeps the notes of the file "
+                           "it came from. Applying this one file is the same as applying those files in that "
+                           "order.")
+                   + tail),
+        "merged_rep": ("# Replaced: __NREP__\n"
+                       + _para("A later document configures the same object as an earlier one (for example a "
+                               "workload ticked in the table that its namespace file keeps out). Only the later "
+                               "one is kept, as applying the files in order would leave it.")),
         # Added after a file's header when it covers workloads whose HPA scales on pod CPU or memory.
         "hpa_on": ("# HPA automation: Enabled for __NHPA__\n"
                    + _para("The prerequisites were confirmed on the kickoff page: PerfectScale automation agent "
@@ -427,18 +453,26 @@ def _hpa_args(hpa):
     return set(hpa.get("on") or ()), hpa.get("opts"), True
 
 
-def bundle(cluster, prepared, rows, selected, ticked=None, hpa=None):
+def bundle(cluster, prepared, rows, selected, ticked=None, hpa=None, excluded=None):
     """Workload scope: the cluster prerequisite, then one file per ranked workload that is both of a
     selected controller type and ticked (ticked = set of ranks; None = every row), in rank order.
     A workload whose HPA scales on pod CPU/memory, in a namespace with HPA automation ticked, gets
     the hpa block once the prerequisites are confirmed, and a note either way. [(filename, n_docs,
-    text)]. JS_BUILD reproduces this exactly from the pieces in the page."""
+    text)]. Rows in `excluded` (a set of ranks) get an explicit Disabled config instead, at the same
+    path, in rank order with the rest; an exclusion wins over a tick. JS_BUILD reproduces this exactly
+    from the pieces in the page."""
     on = set(selected)
+    xs = set(excluded or ())
     hon, opts, noted = _hpa_args(hpa)
-    rs = [r for r in rows if r["type"] in on and (ticked is None or r["rank"] in ticked)]
+    rs = [r for r in rows if r["type"] in on and (r["rank"] in xs or ticked is None or r["rank"] in ticked)]
     heads = file_heads(cluster, prepared)
     out = [(f"{slug(cluster)}-cluster-automation-config.yaml", 1, heads["cluster"] + cluster_doc())]
     for r in rs:
+        if r["rank"] in xs:
+            head = (heads["wlxfile"].replace("__WLKIND__", r["type"]).replace("__WLNAME__", r["name"])
+                    .replace("__WLNS__", r["ns"]).replace("__WLRANK__", str(r["rank"])))
+            out.append((wl_file(r), 1, head + "---\n" + explicit_exclusion_doc(r)))
+            continue
         head = (heads["wlfile"].replace("__WLKIND__", r["type"]).replace("__WLNAME__", r["name"])
                 .replace("__WLNS__", r["ns"]).replace("__WLRANK__", str(r["rank"])))
         doc = workload_doc(r)
@@ -468,21 +502,42 @@ def exclusion_doc(ns, x):
             "  automation:\n    operational:\n      automationMode: \"Disabled\"\n")
 
 
+def explicit_exclusion_doc(r):
+    """An explicit exclusion ticked in the ranked table: a Disabled WorkloadAutomationConfig with the
+    same metadata.name as workload_doc(r), so it replaces an enabling config rather than competing
+    with it (PerfectScale docs: "Excluding a namespace or workload from the Automation with CRD")."""
+    return (_cm(0, "Excluded explicitly on the POV kickoff page.")
+            + f"apiVersion: {API}\nkind: WorkloadAutomationConfig\nmetadata:\n"
+            f"  name: {q(cr_name(r))}\n  namespace: {q(r['ns'])}\n"
+            f"spec:\n  targetRef:\n    kind: {r['type']}\n    name: {q(r['name'])}\n"
+            "  automation:\n    operational:\n" + _kv(6, 'automationMode: "Disabled"', "no automation for this workload"))
+
+
+# Same metadata.name as NS_HEAD's enabling config: one NamespaceAutomationConfig per namespace, so an
+# exclusion replaces an enabling config of the same namespace instead of competing with it.
+NSX_DOC = (f"apiVersion: {API}\nkind: NamespaceAutomationConfig\nmetadata:\n"
+           "  name: namespace-automation-config\n  namespace: __NS__\nspec:\n  automation:\n    operational:\n"
+           + _kv(6, 'automationMode: "Disabled"', "no automation in this namespace"))
+
+
 def ns_enabled(n, selected):
     """The kinds a namespace's config enables: selected AND automatable in that namespace, so a
     namespace with no StatefulSets never gets StatefulSet automation switched on for later."""
     return [t for t in POV_CR_TYPES if t in set(selected) and t in n["auto"]]
 
 
-def bundle_ns(cluster, prepared, namespaces, checked, selected, hpa=None, jvm_on=()):
+def bundle_ns(cluster, prepared, namespaces, checked, selected, hpa=None, jvm_on=(), excluded=()):
     """Namespace scope: the cluster prerequisite, then one file per checked namespace holding its
     NamespaceAutomationConfig and a Disabled config for each workload kept out of it. Platform-
     managed and fully kept-out namespaces are never written, and a namespace with none of the
     selected kinds is skipped. A namespace with workloads whose HPA scales on pod CPU/memory and HPA
     automation ticked gets the hpa block in the same config - one NamespaceAutomationConfig per
-    namespace, so it cannot be a second file - once the prerequisites are confirmed. JS_BUILD_NS
-    reproduces this exactly."""
-    ck = set(checked)
+    namespace, so it cannot be a second file - once the prerequisites are confirmed. Then one
+    exclusion file per namespace in `excluded`, any namespace listed (platform-managed and held
+    ones too: excluding kube-system is a documented case), at the same path an enabling file would
+    take; an exclusion wins over a tick. JS_BUILD_NS reproduces this exactly."""
+    xs = set(excluded or ())
+    ck = set(checked) - xs
     hon, opts, noted = _hpa_args(hpa)
     heads = file_heads(cluster, prepared)
     out = [(f"{slug(cluster)}-cluster-automation-config.yaml", 1, heads["cluster"] + cluster_doc())]
@@ -503,7 +558,69 @@ def bundle_ns(cluster, prepared, namespaces, checked, selected, hpa=None, jvm_on
                 doc += hpa_block(opts)
         text = head + "---\n" + doc + "".join("---\n" + exclusion_doc(n["ns"], x) for x in ex)
         out.append((f"namespaces/{n['ns']}-namespace-automation-config.yaml", 1 + len(ex), text))
+    for n in namespaces:
+        if n["ns"] in xs:
+            out.append((f"namespaces/{n['ns']}-namespace-automation-config.yaml", 1,
+                        heads["nsxfile"].replace("__NSNAME__", n["ns"]) + "---\n" + NSX_DOC.replace("__NS__", q(n["ns"]))))
     return out
+
+
+def _split_file(text):
+    """(header lines, [document lines]) of a generated file: comments, then documents after '---'."""
+    L = text.split("\n")
+    if L and L[-1] == "":
+        L.pop()
+    idx = [i for i, x in enumerate(L) if x == "---"]
+    if not idx:
+        return [], [L]
+    return L[:idx[0]], [L[a + 1:b] for a, b in zip(idx, idx[1:] + [len(L)])]
+
+
+def _obj_key(doc):
+    k = n = ns = ""
+    for x in doc:
+        if not k and x.startswith("kind:"):
+            k = x[5:].strip()
+        elif not n and x.startswith("  name:"):
+            n = x[7:].strip()
+        elif not ns and x.startswith("  namespace:"):
+            ns = x[12:].strip()
+    return k + "|" + ns + "|" + n
+
+
+def merge_files(heads, files, title):
+    """(documents, text): files [(name, docs, text)] as one consolidated file. A file seen before (by
+    name: the cluster prerequisite every pod set carries) is skipped; a document configuring the same
+    object as a later one is dropped, as applying the files in order would leave the later one. Each
+    file's header comments move under the '---' of its first kept document, so they stay with it.
+    heads = the "merged" and "merged_rep" pieces as lists of lines. JS_MERGE's psMerge() mirrors this."""
+    seen, items = set(), []
+    for fi, (name, _, text) in enumerate(files):
+        if name in seen:
+            continue
+        seen.add(name)
+        head, ds = _split_file(text)
+        for j, d in enumerate(ds):
+            items.append((fi, head if j == 0 else [], d, _obj_key(d)))
+    last = {it[3]: i for i, it in enumerate(items)}
+    body, pend, n, rep = [], {}, 0, 0
+    for i, (fi, h, d, k) in enumerate(items):
+        if last[k] != i:
+            rep += 1
+            if h:
+                pend[fi] = h
+            continue
+        body += ["---"] + pend.pop(fi, []) + h + d
+        n += 1
+    m = {"__TITLE__": title, "__NDOCS__": str(n), "__NFILES__": str(len(seen)), "__NREP__": str(rep)}
+    top = [_sub(x, m) for x in heads["merged"]] + ([_sub(x, m) for x in heads["merged_rep"]] if rep else [])
+    return n, "\n".join(top + body) + "\n"
+
+
+def _sub(s, m):
+    for k, v in m.items():
+        s = s.replace(k, v)
+    return s
 
 
 def page_data(cluster, prepared, rows, namespaces=()):
@@ -518,7 +635,11 @@ def page_data(cluster, prepared, rows, namespaces=()):
         "hpa_defaults": HPA_DEFAULTS,
         "cw_lines": cluster_wide_parts(cluster, prepared, namespaces)[0], "cw_jvm": [{"g": g, "lines": d} for g, d in cluster_wide_parts(cluster, prepared, namespaces)[1]], "cw_stub": cluster_wide_hpa_stub().rstrip("\n").split("\n"),
         "rows": [{"rank": r["rank"], "ns": r["ns"], "name": r["name"], "type": r["type"], "file": wl_file(r),
-                  "hpa": r.get("hpa_class") == "pod_resource", "wl_doc": L(workload_doc(r))} for r in rows],
+                  "hpa": r.get("hpa_class") == "pod_resource", "wl_doc": L(workload_doc(r)),
+                  "wlx_doc": L(explicit_exclusion_doc(r))} for r in rows],
+        # Every listed namespace can be excluded, platform-managed and held ones included.
+        "xns": [{"ns": n["ns"], "ns_q": q(n["ns"])} for n in namespaces], "nsx_doc": L(NSX_DOC),
+        "merge": {k: L(v.rstrip("\n")) for k, v in file_heads(cluster, prepared).items() if k in ("merged", "merged_rep")},
         "namespaces": [{"ns": n["ns"], "ns_q": q(n["ns"]), "auto": n["auto"], "hpa_n": (n.get("hpa") or {}).get("n", 0),
                         "excl": [{"type": x["type"], "g": x["name"] if x["reason"] == "jvm" else None, "doc": L(exclusion_doc(n["ns"], x))} for x in n["excl"]]}
                        for n in namespaces if not n["managed"] and not n.get("held")],
@@ -538,13 +659,15 @@ rng('memoryTrigger',o.mem_min,o.mem_max,'lowest memory trigger (%) it writes');
 return L.join(String.fromCharCode(10))+String.fromCharCode(10)}
 function psPl(n,w){return n+' '+w+(n===1?'':'s')}"""
 
-JS_BUILD = """function psBuild(D,sel,ticked,hpa){
+JS_BUILD = """function psBuild(D,sel,ticked,hpa,excl){
 var J=function(a){return a.join('\\n')};
 var on={};sel.forEach(function(t){on[t]=1});
 var hon={};((hpa&&hpa.on)||[]).forEach(function(n){hon[n]=1});var opts=hpa?hpa.opts:null;
 var tk=null;if(ticked){tk={};ticked.forEach(function(k){tk[k]=1})}
+var xs={};(excl||[]).forEach(function(k){xs[k]=1});
 var out=[{name:D.slug+'-cluster-automation-config.yaml',docs:1,text:J(D.head.cluster)+J(D.cluster_doc)}];
-D.rows.forEach(function(r){if(!on[r.type]||(tk&&!tk[r.rank]))return;
+D.rows.forEach(function(r){if(!on[r.type]||(!xs[r.rank]&&tk&&!tk[r.rank]))return;
+if(xs[r.rank]){out.push({name:r.file,docs:1,text:J(D.head.wlxfile).split('__WLKIND__').join(r.type).split('__WLNAME__').join(r.name).split('__WLNS__').join(r.ns).split('__WLRANK__').join(String(r.rank))+'---\\n'+J(r.wlx_doc)});return}
 var head=J(D.head.wlfile).split('__WLKIND__').join(r.type).split('__WLNAME__').join(r.name).split('__WLNS__').join(r.ns).split('__WLRANK__').join(String(r.rank));
 var doc=J(r.wl_doc);
 if(hpa&&r.hpa&&hon[r.ns]){head+=J(D.head[opts?'hpa_on':'hpa_off']).split('__NHPA__').join('this workload');if(opts)doc+=psHpa(opts)}
@@ -553,9 +676,10 @@ return out}"""
 
 JS_BUILD_NS = """function psEnabled(D,n,sel){var on={};sel.forEach(function(t){on[t]=1});
 return D.types.filter(function(t){return on[t]&&n.auto[t]})}
-function psBuildNs(D,checked,sel,hpa){
+function psBuildNs(D,checked,sel,hpa,excl){
 var J=function(a){return a.join('\\n')};
-var ck={};checked.forEach(function(n){ck[n]=1});
+var xs={};(excl||[]).forEach(function(n){xs[n]=1});
+var ck={};checked.forEach(function(n){if(!xs[n])ck[n]=1});
 var hon={};((hpa&&hpa.on)||[]).forEach(function(n){hon[n]=1});var opts=hpa?hpa.opts:null;
 var out=[{name:D.slug+'-cluster-automation-config.yaml',docs:1,text:J(D.head.cluster)+J(D.cluster_doc)}];
 D.namespaces.forEach(function(n){if(!ck[n.ns])return;
@@ -566,7 +690,26 @@ var doc=J(D.ns_head).split('__NS__').join(n.ns_q)+en.map(function(t){return J(D.
 if(hpa&&n.hpa_n&&hon[n.ns]){head+=J(D.head[opts?'hpa_on':'hpa_off']).split('__NHPA__').join(psPl(n.hpa_n,'workload')+' with a pod CPU/memory HPA');if(opts)doc+=psHpa(opts)}
 var text=head+'---\\n'+doc+ex.map(function(x){return '---\\n'+J(x.doc)}).join('');
 out.push({name:'namespaces/'+n.ns+'-namespace-automation-config.yaml',docs:1+ex.length,text:text})});
+(D.xns||[]).forEach(function(n){if(!xs[n.ns])return;
+out.push({name:'namespaces/'+n.ns+'-namespace-automation-config.yaml',docs:1,text:J(D.head.nsxfile).split('__NSNAME__').join(n.ns)+'---\\n'+J(D.nsx_doc).split('__NS__').join(n.ns_q)})});
 return out}"""
+
+# Pure: mirrors merge_files(). files [{name,docs,text}] -> {docs,text}: one consolidated file.
+JS_MERGE = """function psMerge(D,files,title){var NL=String.fromCharCode(10),seen={},nf=0,items=[];
+function split(t){var L=t.split(NL);if(L.length&&L[L.length-1]==='')L.pop();var idx=[];L.forEach(function(x,i){if(x==='---')idx.push(i)});
+ if(!idx.length)return [[],[L]];var ds=[];idx.forEach(function(a,j){ds.push(L.slice(a+1,j+1<idx.length?idx[j+1]:L.length))});return [L.slice(0,idx[0]),ds]}
+function key(d){var k='',n='',ns='';d.forEach(function(x){if(!k&&x.indexOf('kind:')===0)k=x.slice(5).trim();
+ else if(!n&&x.indexOf('  name:')===0)n=x.slice(7).trim();else if(!ns&&x.indexOf('  namespace:')===0)ns=x.slice(12).trim()});return k+'|'+ns+'|'+n}
+files.forEach(function(f,fi){if(seen[f.name])return;seen[f.name]=1;nf++;var s=split(f.text);
+ s[1].forEach(function(d,j){items.push({fi:fi,h:j===0?s[0]:[],d:d,k:key(d)})})});
+var last={};items.forEach(function(it,i){last[it.k]=i});
+var body=[],pend={},n=0,rep=0;
+items.forEach(function(it,i){if(last[it.k]!==i){rep++;if(it.h.length)pend[it.fi]=it.h;return}
+ body=body.concat(['---'],pend[it.fi]||[],it.h,it.d);delete pend[it.fi];n++});
+var m={'__TITLE__':title,'__NDOCS__':String(n),'__NFILES__':String(nf),'__NREP__':String(rep)};
+function sub(a){return a.map(function(x){Object.keys(m).forEach(function(k){x=x.split(k).join(m[k])});return x})}
+var top=sub(D.merge.merged).concat(rep?sub(D.merge.merged_rep):[]);
+return {docs:n,text:top.concat(body).join(NL)+NL}}"""
 
 # Pure line diff for CRD history: an LCS walk with two lines of context around each change, and a
 # file-level comparison of two sets. Newlines come from String.fromCharCode(10) so no escaped newline
@@ -613,6 +756,10 @@ var cbs=[].slice.call(box.querySelectorAll('input[type=checkbox]'));
 var nck=[].slice.call(document.querySelectorAll('#povns tr:not([data-managed]) input.nsck'));
 var hon=[].slice.call(document.querySelectorAll('#povns input.hpaon'));
 var wck=[].slice.call(document.querySelectorAll('table.povgrp input.wlck'));
+// Explicit exclusions: a Disabled config per ticked row. Include and Exclude are exclusive on a row.
+var wxk=[].slice.call(document.querySelectorAll('table.povgrp input.wlx')),nxk=[].slice.call(document.querySelectorAll('#povns input.nsx'));
+var TITLE={wl:'workload CRDs',ns:'namespace CRDs',node:'node automation CRDs',all:'all automation CRDs'};
+function mname(k){return D.slug+'-'+{wl:'workload',ns:'namespace',node:'node',all:'all'}[k]+'-automation-crds.yaml'}
 function vis(c){var tr=c.closest('tr');return !tr.hidden&&!tr.classList.contains('off')}
 function sel(){return cbs.filter(function(c){return c.checked}).map(function(c){return c.value})}
 // HPA automation: the namespaces with it ticked, and the restrictions from the HPA automation section.
@@ -634,32 +781,36 @@ function hpaArg(){if(!hon.length)return null;var ready=!!(HP.agent&&HP.agent.che
 // the type comes back, but is never generated and never counted.
 function ticked(){return nck.filter(function(c){return c.checked&&!c.disabled&&vis(c)}).map(function(c){return c.value})}
 function wticked(){return wck.filter(function(c){return c.checked&&vis(c)}).map(function(c){return +c.value})}
+function wxticked(){return wxk.filter(function(c){return c.checked&&vis(c)}).map(function(c){return +c.value})}
+function nxticked(){return nxk.filter(function(c){return c.checked&&vis(c)}).map(function(c){return c.value})}
+function xOf(c){var o=c.closest('tr').querySelector(c.classList.contains('wlck')?'input.wlx':'input.nsx');return !!(o&&o.checked)}
 function m(v){return '$'+Math.round(v).toLocaleString('en-US')}
 function pl(n,w){return n+' '+w+(n===1?'':'s')}
 var last=null,inview={};
-function key(kind){return ('jvm:'+JSON.stringify(D.jvm_on)+'|')+(kind==='wl'?'wl|'+sel().join(',')+'|'+wticked().join(','):'ns|'+sel().join(',')+'|'+ticked().join(','))+'|hpa:'+JSON.stringify(hpaArg())}
+function key(kind){if(kind==='node')return 'node|'+JSON.stringify(nodeArg());return ('jvm:'+JSON.stringify(D.jvm_on)+'|')+(kind==='wl'?'wl|'+sel().join(',')+'|'+wticked().join(',')+'|x:'+wxticked().join(','):'ns|'+sel().join(',')+'|'+ticked().join(',')+'|x:'+nxticked().join(','))+'|hpa:'+JSON.stringify(hpaArg())}
 // Generated output: one rollup per CRD type, each with its own files, download and stale flag. A type
 // appears once something generates it; KINDS fixes the order and the titles for the ones to come.
 var OUT={},KINDS=[['wl','Pod automation - workload CRDs'],['ns','Pod automation - namespace CRDs'],['hpa','HPA automation'],
- ['karpenter','Karpenter'],['binpacking','Bin packing']];
+ ['node','Node automation - bin packing and Karpenter']];
 // The HPA group reviews the pod automation files, so it is out of date whenever one of them is.
 function isStale(k){var g=OUT[k];if(!g)return false;if(k==='hpa')return isStale('wl')||isStale('ns');return key(k)!==g.key}
 function stale(){KINDS.forEach(function(k){var el=document.querySelector('.outgrp[data-k="'+k[0]+'"] .gstale');if(el)el.hidden=!isStale(k[0])})}
 function apply(){
  var s=sel(),on={};s.forEach(function(t){on[t]=1});
- var shown=0,n=0,pot=0,risk=0,nns={},G={};inview={};
+ var shown=0,n=0,pot=0,risk=0,nns={},G={},nxw=0;inview={};
  document.querySelectorAll('table.povgrp tbody tr[data-type]').forEach(function(tr){
   var shown1=!!on[tr.dataset.type],g=tr.closest('table').dataset.g,a=G[g]||(G[g]={n:0,pot:0,t:0});
   tr.classList.toggle('off',!shown1);
   var det=tr.parentNode.querySelector('tr.nsdet[data-for="'+tr.dataset.ns+'"]');if(det)det.classList.toggle('off',!shown1);
   if(!shown1)return;shown++;a.n++;a.pot+=+tr.dataset.pot;
-  if(tr.querySelector('input.wlck').checked){a.t++;n++;pot+=+tr.dataset.pot;if(+tr.dataset.sev>=3)risk++;nns[tr.dataset.n]=1;inview[tr.dataset.n]=(inview[tr.dataset.n]||0)+1}});
+  if(tr.querySelector('input.wlck').checked){a.t++;n++;pot+=+tr.dataset.pot;if(+tr.dataset.sev>=3)risk++;nns[tr.dataset.n]=1;inview[tr.dataset.n]=(inview[tr.dataset.n]||0)+1}
+  if(tr.querySelector('input.wlx').checked){a.x=(a.x||0)+1;nxw++}});
  document.querySelectorAll('.gsum').forEach(function(el){var a=G[el.dataset.g]||{n:0,pot:0,t:0};
-  el.textContent=a.n?(pl(a.n,'workload')+' \u00b7 '+m(a.pot)+'/mo potential savings \u00b7 '+a.t+' ticked'):'None of the selected controller types'});
+  el.textContent=a.n?(pl(a.n,'workload')+' \u00b7 '+m(a.pot)+'/mo potential savings \u00b7 '+a.t+' ticked'+(a.x?' \u00b7 '+a.x+' excluded':'')):'None of the selected controller types'});
  var k=Object.keys(nns).length;
  document.getElementById('typesum').textContent=s.length===cbs.length?'All ('+s.length+')':(s.length?s.join(', '):'None');
- document.getElementById('scope').textContent=shown?(n+' of '+pl(shown,'workload')+' ticked across '+pl(k,'namespace')+' \\u00b7 '+m(pot)+'/mo potential savings \\u00b7 '+risk+' at High or Critical risk'):'No ranked workloads match. Pick at least one controller type.';
- document.getElementById('genwl').disabled=!n;
+ document.getElementById('scope').textContent=shown?(n+' of '+pl(shown,'workload')+' ticked across '+pl(k,'namespace')+' \\u00b7 '+m(pot)+'/mo potential savings \\u00b7 '+risk+' at High or Critical risk'+(nxw?' \\u00b7 '+nxw+' excluded':'')):'No ranked workloads match. Pick at least one controller type.';
+ document.getElementById('genwl').disabled=!n&&!nxw;
  var nShown=0,nGen=0,npot=0,nex=0;
  document.querySelectorAll('#povns tbody tr').forEach(function(tr){
   if(tr.dataset.managed){tr.hidden=!tr.dataset.types.split(',').some(function(t){return on[t]});return}
@@ -671,18 +822,23 @@ function apply(){
   c[4].textContent=m(p)+'/mo';c[4].dataset.v=p;c[5].textContent=r||'-';c[5].dataset.v=r;
   c[6].textContent=ex||'-';c[6].dataset.v=ex;c[7].textContent=iv||'-';c[7].dataset.v=iv;
   if(tr.querySelector('input.nsck').checked){nGen++;npot+=p;nex+=ex}});
- document.getElementById('nsscope').textContent=nShown?(nGen?(nGen+' of '+pl(nShown,'namespace')+' ticked \\u00b7 '+pl(nGen,'file')+' to write \\u00b7 '+m(npot)+'/mo potential savings covered \\u00b7 '+pl(nex,'workload')+' kept out'):'No namespace ticked.'):'No namespace runs the selected controller types.';
- document.getElementById('genns').disabled=!nGen;
+ var nx=nxticked(),conf=nx.filter(function(x){return inview[x]}).length;
+ document.getElementById('nsscope').textContent=(nShown?(nGen?(nGen+' of '+pl(nShown,'namespace')+' ticked \\u00b7 '+pl(nGen,'file')+' to write \\u00b7 '+m(npot)+'/mo potential savings covered \\u00b7 '+pl(nex,'workload')+' kept out'):'No namespace ticked.'):'No namespace runs the selected controller types.')
+  +(nx.length?' \\u00b7 '+pl(nx.length,'namespace')+' excluded':'')+(conf?' \\u00b7 Warning: '+pl(conf,'excluded namespace')+' '+(conf===1?'holds':'hold')+' workloads ticked in the ranked table, and their workload configs override the exclusion.':'');
+ document.getElementById('genns').disabled=!nGen&&!nx.length;
  var hs=document.getElementById('hpastate');
  if(hs){var a=hpaArg();hs.textContent=!a?'':(a.opts?('Generated files will include HPA automation in '+pl(a.on.length,'namespace')+
   ' with HPA automation ticked, and in the workload files of their HPA workloads.'):
   'HPA automation is not included in generated files until both prerequisites are ticked'+(document.getElementById('hpaerr').textContent?' and the restrictions are valid':'')+'.')}
  stale()}
-cbs.concat(nck,wck).forEach(function(c){c.addEventListener('change',apply)});
+// Registered before apply's listener so the counts see the cleared partner box.
+[[wck,'input.wlx'],[wxk,'input.wlck'],[nck,'input.nsx'],[nxk,'input.nsck']].forEach(function(p){p[0].forEach(function(c){c.addEventListener('change',function(){
+ if(c.checked){var o=c.closest('tr').querySelector(p[1]);if(o&&!o.disabled)o.checked=false}})})});
+cbs.concat(nck,wck,wxk,nxk).forEach(function(c){c.addEventListener('change',apply)});
 hon.forEach(function(c){c.addEventListener('change',apply)});
 [HP.agent,HP.exporter,document.getElementById('hpak133')].concat([].slice.call(document.querySelectorAll('input.hpain'))).forEach(function(el){
  if(el)el.addEventListener(el.type==='checkbox'?'change':'input',apply)});
-function all(list,v){list.forEach(function(c){if((vis(c)&&!c.disabled)||!v)c.checked=v});apply()}
+function all(list,v){list.forEach(function(c){if((vis(c)&&!c.disabled&&!xOf(c))||!v)c.checked=v});apply()}
 document.getElementById('tall').addEventListener('click',function(){cbs.forEach(function(c){c.checked=true});apply()});
 document.getElementById('tnone').addEventListener('click',function(){cbs.forEach(function(c){c.checked=false});apply()});
 document.querySelectorAll('button.gsel').forEach(function(b){b.addEventListener('click',function(){
@@ -690,7 +846,7 @@ document.querySelectorAll('button.gsel').forEach(function(b){b.addEventListener(
  all([].slice.call(t.querySelectorAll('input.wlck')),b.dataset.v==='1')})});
 document.getElementById('nsall').addEventListener('click',function(){all(nck,true)});
 document.getElementById('nsnone').addEventListener('click',function(){all(nck,false)});
-document.getElementById('nsmatch').addEventListener('click',function(){nck.forEach(function(c){c.checked=!c.disabled&&!!inview[c.value]});apply()});
+document.getElementById('nsmatch').addEventListener('click',function(){nck.forEach(function(c){c.checked=!c.disabled&&!xOf(c)&&!!inview[c.value]});apply()});
 btn.addEventListener('click',function(ev){ev.stopPropagation();var o=box.hidden;box.hidden=!o;btn.setAttribute('aria-expanded',o?'true':'false')});
 document.addEventListener('click',function(ev){if(!box.hidden&&!box.contains(ev.target)&&ev.target!==btn){box.hidden=true;btn.setAttribute('aria-expanded','false')}});
 document.addEventListener('keydown',function(ev){if(ev.key==='Escape'&&!box.hidden){box.hidden=true;btn.setAttribute('aria-expanded','false');btn.focus()}});
@@ -724,39 +880,47 @@ function renderOut(openK){var box=document.getElementById('outgroups'),was={};
   var d=document.createElement('details');d.className='outgrp';d.dataset.k=k[0];d.open=k[0]===openK||!!was[k[0]];
   var s=document.createElement('summary');var t=document.createElement('span');t.className='gt';t.textContent=k[1];s.appendChild(t);
   var sub=document.createElement('span');sub.className='mut gsub';
-  sub.textContent=' '+(g.review?pl(g.src.filter(function(x){return block(x.f.text)}).length,'file')+' with the hpa block':pl(g.files.length,'file'))+
+  sub.textContent=' '+(g.review?pl(g.src.filter(function(x){return block(x.f.text)}).length,'file')+' with the hpa block':(g.layout==='merged'?'1 consolidated file from '+g.files.length:pl(g.files.length,'file')))+
    ' \u00b7 generated '+g.at.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});s.appendChild(sub);
   var st=document.createElement('span');st.className='warn gstale';st.hidden=true;st.textContent=' The selection has changed since - generate again.';s.appendChild(st);
   if(g.saved)sub.textContent+=g.saved.error?(' \u00b7 not saved: '+g.saved.error):(g.saved.unchanged?(' \u00b7 unchanged since '+g.saved.id):(' \u00b7 saved as '+g.saved.id));
   d.appendChild(s);var p=document.createElement('p');p.textContent=g.what;d.appendChild(p);
-  if(!g.review){var z=document.createElement('button');z.type='button';z.textContent='Download these ('+pl(g.files.length,'file')+', .zip)';
-   z.addEventListener('click',function(){save(g.zn,psZip(g.files))});var zp=document.createElement('p');zp.appendChild(z);d.appendChild(zp);
-   g.files.forEach(function(f){d.appendChild(fileRow(f))})}
+  if(!g.review){var lay=document.createElement('div');lay.className='layout';
+   [['merged','One consolidated file'],['individual','Individual files ('+g.files.length+')']].forEach(function(o){var lb=document.createElement('label'),r=document.createElement('input');
+    r.type='radio';r.name='lay-'+k[0];r.value=o[0];r.checked=g.layout===o[0];r.addEventListener('change',function(){g.layout=o[0];renderOut(k[0])});
+    lb.appendChild(r);lb.appendChild(document.createTextNode(' '+o[1]));lay.appendChild(lb)});d.appendChild(lay);
+   if(g.layout==='merged'){var mm=psMerge(D,g.files,TITLE[k[0]]);d.appendChild(fileRow({name:mname(k[0]),docs:mm.docs,text:mm.text}))}
+   else{var z=document.createElement('button');z.type='button';z.textContent='Download these ('+pl(g.files.length,'file')+', .zip)';
+    z.addEventListener('click',function(){save(g.zn,psZip(g.files))});var zp=document.createElement('p');zp.appendChild(z);d.appendChild(zp);
+    g.files.forEach(function(f){d.appendChild(fileRow(f))})}}
   else g.src.forEach(function(x){var b=block(x.f.text);if(b)d.appendChild(fileRow(x.f,b))});
   box.appendChild(d)});
  var out=document.getElementById('out'),h=document.getElementById('outtitle'),any=!!Object.keys(OUT).length;out.hidden=!any;
  if(h){h.hidden=!any;if(any&&openK&&h.getAttribute('aria-expanded')==='false')h.click()}
  stale()}
-function show(kind,files,what,zn){OUT[kind]={files:files,what:what,zn:zn,key:key(kind),at:new Date()};hpaGroup();renderOut(kind);saveSet(kind);
+// More than one file defaults to one consolidated file; the group's toggle switches to individual files.
+function show(kind,files,what,zn){OUT[kind]={files:files,what:what,zn:zn,key:key(kind),at:new Date(),layout:files.length>1?'merged':'individual'};hpaGroup();renderOut(kind);saveSet(kind);
  document.querySelector('.outgrp[data-k="'+kind+'"]').scrollIntoView({behavior:'smooth',block:'start'})}
 function hnote(){var a=hpaArg();return !a?'':(a.opts?' HPA automation included for '+pl(a.on.length,'namespace')+'.':' HPA automation not included: prerequisites not confirmed.')}
-document.getElementById('genwl').addEventListener('click',function(){var s=sel(),fs=psBuild(D,s,wticked(),hpaArg());if(fs.length<2)return;
- show('wl',fs,'Controller types: '+s.join(', ')+'. '+pl(fs.length-1,'ticked workload')+', one file each, plus the cluster prerequisite.'+hnote(),D.slug+'-workload-automation-crds.zip')});
-document.getElementById('genns').addEventListener('click',function(){var s=sel(),fs=psBuildNs(D,ticked(),s,hpaArg());if(fs.length<2)return;
- show('ns',fs,'Controller types: '+s.join(', ')+'. '+pl(fs.length-1,'ticked namespace')+', one file each, plus the cluster prerequisite.'+hnote(),D.slug+'-namespace-automation-crds.zip')});
-// Download all: every group's files once each (the cluster prerequisite appears in both pod groups).
-document.getElementById('zip').addEventListener('click',function(){var seen={},every=[];
- KINDS.forEach(function(k){var g=OUT[k[0]];if(g&&!g.review)g.files.forEach(function(f){if(!seen[f.name]){seen[f.name]=1;every.push(f)}})});
- if(every.length)save(D.slug+'-automation-crds.zip',psZip(every))});
+function nX(fs,t){return fs.filter(function(f){return f.text.indexOf('# PerfectScale automation - '+t+' exclusion')===0}).length}
+document.getElementById('genwl').addEventListener('click',function(){var s=sel(),fs=psBuild(D,s,wticked(),hpaArg(),wxticked());if(fs.length<2)return;var x=nX(fs,'workload');
+ show('wl',fs,'Controller types: '+s.join(', ')+'. '+pl(fs.length-1-x,'ticked workload')+(x?' and '+pl(x,'excluded workload')+' (a Disabled config each)':'')+', one config each, plus the cluster prerequisite.'+hnote(),D.slug+'-workload-automation-crds.zip')});
+document.getElementById('genns').addEventListener('click',function(){var s=sel(),fs=psBuildNs(D,ticked(),s,hpaArg(),nxticked());if(fs.length<2)return;var x=nX(fs,'namespace');
+ show('ns',fs,'Controller types: '+s.join(', ')+'. '+pl(fs.length-1-x,'ticked namespace')+(x?' and '+pl(x,'excluded namespace')+' (a Disabled config each)':'')+', one config each, plus the cluster prerequisite.'+hnote(),D.slug+'-namespace-automation-crds.zip')});
+// Download all: every group's files once each (the cluster prerequisite appears in both pod groups),
+// in apply order - namespaces, then workloads, then node automation - as one file or as a zip.
+function every(){var seen={},out=[];['ns','wl','node'].forEach(function(k){var g=OUT[k];if(g&&!g.review)g.files.forEach(function(f){if(!seen[f.name]){seen[f.name]=1;out.push(f)}})});return out}
+document.getElementById('zip').addEventListener('click',function(){var ev=every();if(ev.length)save(D.slug+'-automation-crds.zip',psZip(ev))});
+document.getElementById('zipone').addEventListener('click',function(){var ev=every();if(ev.length)save(mname('all'),new Blob([psMerge(D,ev,TITLE.all).text],{type:'application/x-yaml'}))});
 // ---- CRD history. Needs the launcher (kickoff.py injects PS_HELPER and stores each set under crds/).
-var H=window.PS_HELPER,PAGE=location.pathname,HIST=[],NL=String.fromCharCode(10),KN={wl:'Workload CRDs',ns:'Namespace CRDs'};
+var H=window.PS_HELPER,PAGE=location.pathname,HIST=[],NL=String.fromCharCode(10),KN={wl:'Workload CRDs',ns:'Namespace CRDs',node:'Node automation CRDs'};
 function api(path,opt){opt=opt||{};opt.headers=Object.assign({'X-PS-Token':H.token},opt.headers||{});
  return fetch(H.api+path,opt).then(function(r){return r.json().then(function(j){if(!r.ok)throw new Error(j.error||('HTTP '+r.status));return j})})}
 function qs(o){return Object.keys(o).map(function(k){return k+'='+encodeURIComponent(o[k])}).join('&')}
 function post(path,body){return api(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})}
 function getSet(id){return api('crd-set?'+qs({page:PAGE,id:id})).then(function(m){return m.files.map(function(f){return {name:f.name,docs:f.docs,text:m.texts[f.name]}})})}
 function saveSet(kind){var g=OUT[kind];if(!H||!g)return;
- post('crd-save',{page:PAGE,kind:kind,files:g.files.map(function(f){return {name:f.name,text:f.text}}),meta:{types:sel(),files:g.files.length,hpa:hpaArg()}})
+ post('crd-save',{page:PAGE,kind:kind,files:g.files.map(function(f){return {name:f.name,text:f.text}}),meta:kind==='node'?{files:g.files.length,node:nodeArg()}:{types:sel(),files:g.files.length,hpa:hpaArg()}})
  .then(function(r){g.saved=r;renderOut();loadHistory()},function(e){g.saved={error:e.message};renderOut()})}
 function mk(t,c,x){var e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e}
 function mkBtn(t,f){var b=mk('button',null,t);b.type='button';b.addEventListener('click',f);return b}
@@ -773,11 +937,11 @@ function rollback(box,s){var cur=current(s.kind);box.textContent='';
  if(!cur||cur.id===s.id){box.appendChild(mk('p',null,'This is the current set of its kind: the latest marked handed to the customer, or the latest saved.'));return}
  api('crd-rollback?'+qs({page:PAGE,id:s.id,from:cur.id})).then(function(r){
   box.appendChild(mk('p',null,'To '+(s.id<cur.id?'go back':'move forward')+' from '+cur.id+(cur.handed?' (handed to the customer)':' (latest saved)')+' to this set:'));var ol=mk('ol','steps');
-  ol.appendChild(mk('li',null,'Download this set and apply it with kubectl apply -f: namespace files first, then workload files.'));
+  var nd=s.kind==='node';ol.appendChild(mk('li',null,'Download this set and apply it with kubectl apply -f: '+(nd?'the cluster settings file first, then the node group files.':'namespace files first, then workload files.')));
   var li=mk('li',null,r.delete.length?('Delete the '+pl(r.delete.length,'object')+' that '+cur.id+' has and this set does not. Applying files never removes them:'):'Nothing to delete: '+cur.id+' has no object this set lacks.');
   if(r.delete.length){li.appendChild(mk('pre','diff',r.delete.join(NL)));var cb=mkBtn('Copy commands',function(){copy(r.delete.join(NL),cb)});li.appendChild(cb)}
   ol.appendChild(li);
-  ol.appendChild(mk('li',null,'To also undo the resource changes automation already made, use the PerfectScale switches in the ClusterAutomationConfig: stopAllAutomation: true pauses automation, cleanupAllAutomation: true reverts every change it made.'));
+  ol.appendChild(mk('li',null,nd?'To also undo what node automation already changed, use the switches in the ClusterNodeGroupAutomationConfig: stopAllAutomation: true pauses it, cleanUpAutomation: true reverts its changes.':'To also undo the resource changes automation already made, use the PerfectScale switches in the ClusterAutomationConfig: stopAllAutomation: true pauses automation, cleanupAllAutomation: true reverts every change it made.'));
   box.appendChild(ol)},function(e){box.appendChild(mk('p','warn','Rollback view failed: '+e.message))})}
 function setRow(s,list){var row=mk('div','crdset'),hd=mk('div','crdh'),box=mk('div','crdbox'),c=s.changes;
  hd.appendChild(mk('b',null,when(s.created)));
@@ -785,6 +949,7 @@ function setRow(s,list){var row=mk('div','crdset'),hd=mk('div','crdh'),box=mk('d
   (c?('+'+c.added.length+' ~'+c.changed.length+' -'+c.removed.length+' files vs previous'):'first set')+' '));
  if(s.handed)hd.appendChild(mk('span','badge','Handed to the customer '+when(s.handed_at)));
  var row2=mk('div','crdacts');
+ row2.appendChild(mkBtn('Download (one file)',function(){getSet(s.id).then(function(f){save('crd-'+s.id+'.yaml',new Blob([psMerge(D,f,TITLE[s.kind]||'CRDs').text],{type:'application/x-yaml'}))})}));
  row2.appendChild(mkBtn('Download (.zip)',function(){getSet(s.id).then(function(f){save('crd-'+s.id+'.zip',psZip(f))})}));
  if(s.previous)row2.appendChild(mkBtn('Diff vs previous',function(){Promise.all([getSet(s.previous),getSet(s.id)]).then(function(r){showDiff(box,r[0],r[1],'Changes since '+s.previous)})}));
  if(OUT[s.kind])row2.appendChild(mkBtn('Diff vs on screen',function(){getSet(s.id).then(function(f){showDiff(box,f,OUT[s.kind].files,'From this set to what is generated on screen')})}));
@@ -795,8 +960,8 @@ function loadHistory(){var L=document.getElementById('crdlist');if(!H||!L)return
  api('crd-history?'+qs({page:PAGE})).then(function(r){HIST=r.sets;L.textContent='';
   document.getElementById('crdhelp').textContent='Every CRD set generated on this page is saved under crds/'+r.cluster+'/ in the tenant folder and kept for good. '+
    'The last three of each kind are shown first. Mark the set you hand to the customer, so a rollback knows what is in the cluster.';
-  if(!HIST.length){L.appendChild(mk('p','mut','No sets saved yet: generate workload or namespace CRDs above.'));return}
-  ['ns','wl'].forEach(function(k){var s=HIST.filter(function(x){return x.kind===k});if(!s.length)return;
+  if(!HIST.length){L.appendChild(mk('p','mut','No sets saved yet: generate workload, namespace or node automation CRDs above.'));return}
+  ['ns','wl','node'].forEach(function(k){var s=HIST.filter(function(x){return x.kind===k});if(!s.length)return;
    var d=mk('details','crdkind');d.open=true;d.appendChild(mk('summary',null,KN[k]+' ('+s.length+' saved)'));var list=mk('div');d.appendChild(list);
    s.slice(0,3).forEach(function(x){setRow(x,list)});
    if(s.length>3){var more=mkBtn('Show all '+s.length,function(){list.textContent='';s.forEach(function(x){setRow(x,list)});more.remove()});d.appendChild(more)}
@@ -819,19 +984,27 @@ var cwb=document.getElementById('cwcopy');if(cwb){cwb.addEventListener('click',f
  document.getElementById('cwdl').addEventListener('click',function(){var t=document.getElementById('cwyaml').textContent,a=document.createElement('a');
   a.href=URL.createObjectURL(new Blob([t],{type:'text/yaml'}));a.download=D.slug+'-cluster-wide-automation-config.yaml';a.click()});
  [HP.agent,HP.exporter].concat([].slice.call(document.querySelectorAll('input.hpain'))).forEach(function(x){if(x)x.addEventListener('change',cwRender)});cwRender()}
+/*NODE_UI*/
 jvmSync();
 loadHistory();
 apply()})()"""
+
+
+def js_ui():
+    """JS_UI with the node automation controls (nodeauto.JS_NODE_UI) spliced into its closure."""
+    from . import nodeauto
+    return JS_UI.replace("/*NODE_UI*/", nodeauto.JS_NODE_UI)
 
 # Sections roll up via JS_COLLAPSE, which runs after JS_RESIZE (and after JS_UI has counted every row)
 # so column widths are measured while everything is still visible. Printing opens the wave groups too:
 # a closed <details> prints as its summary line only.
 JS_PRINT = """addEventListener('beforeprint',function(){document.querySelectorAll('details.wgrp,details.hparoll,details.hpascript,details.outgrp,details.cwdoc').forEach(function(d){d.open=true})})"""
 
-POV_CSS = """.pd{position:relative;display:inline-block}
+POV_CSS = """:root{--add:#1a7f37;--del:#cf222e}@media(prefers-color-scheme:dark){:root{--add:#56d364;--del:#ff7b72}}
+.pd{position:relative;display:inline-block}
 .ctl .cfg{font:inherit;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}
 .ctl .cfg:hover,.ctl .cfg[aria-expanded=true]{border-color:var(--acc);color:var(--acc)}
-.go{font:inherit;font-weight:600;color:#fff;background:var(--acc);border:1px solid var(--acc);border-radius:6px;padding:4px 12px;cursor:pointer;margin-left:8px}
+.go{font:inherit;font-weight:600;color:var(--bg);background:var(--acc);border:1px solid var(--acc);border-radius:6px;padding:4px 12px;cursor:pointer;margin-left:8px}
 .go:disabled{opacity:.45;cursor:not-allowed}
 .ctl #scope,#nsscope{margin-left:10px}
 .nsbar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin:10px 0}
@@ -846,7 +1019,7 @@ POV_CSS = """.pd{position:relative;display:inline-block}
 .hpagrid .hpaf span{display:block;font-size:13px;color:var(--mut)}
 .hpagrid input{font:inherit;width:7em;padding:2px 6px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--fg)}
 .hpastate{font-size:13px;font-weight:600}
-.snapnote{font-size:13px;border-left:3px solid #2f6fdb;padding:4px 10px;background:#f3f7fd}
+.snapnote{font-size:13px;border-left:3px solid var(--acc);padding:4px 10px;background:var(--card);color:var(--fg)}
 details.hparoll>summary,details.outgrp>summary{cursor:pointer;font-weight:600}
 details.outgrp>summary .gsub,details.outgrp>summary .gstale{font-weight:400}
 table.hpaft{table-layout:fixed}table.hpaft th:nth-child(1){width:28%}table.hpaft th:nth-child(2){width:18%}
@@ -854,7 +1027,7 @@ table.hpaft th:nth-child(3){width:16%}table.hpaft td.wnote{font-size:13px;color:
 .crdset{border-top:1px solid var(--line);padding:6px 0}.crdacts button,.crdbox button{font:inherit;font-size:12px;margin:4px 6px 0 0;cursor:pointer}
 .badge{display:inline-block;font-size:12px;background:var(--card);border:1px solid var(--acc);color:var(--acc);border-radius:10px;padding:0 8px;margin-left:6px}
 pre.diff{font-size:12px;white-space:pre-wrap;word-break:break-all;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:6px 8px;max-height:420px;overflow:auto}
-pre.diff .da,.dadd{color:#1a7f37}pre.diff .dd,.ddel{color:#cf222e}pre.diff .dg{color:var(--mut)}
+pre.diff .da,.dadd{color:var(--add)}pre.diff .dd,.ddel{color:var(--del)}pre.diff .dg{color:var(--mut)}
 details.crdkind>summary{cursor:pointer;font-weight:600}
 ul.hpal{margin:0;padding-left:18px}ul.hpal li.hk-report{color:var(--mut)}ul.hpal li.hk-min{font-style:italic}
 details.hpascript pre{white-space:pre-wrap;word-break:break-all;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:6px 8px;font-size:12px}
@@ -876,6 +1049,9 @@ table.povgrp button.nstog{font-weight:600}
 table.povgrp td.wnote{font-size:13px;color:var(--mut)}
 table.povgrp tr.nsdet>td{font-size:13px;color:var(--mut);background:var(--card)}
 tr.off{display:none}
+tr.ndet td{color:var(--mut)}
+.layout{display:flex;gap:16px;font-size:14px;margin:4px 0 8px}.layout label{cursor:pointer}
+#nodesec .hpagrid input[type=text]{width:100%;max-width:24em}
 #files{max-height:70vh;overflow:auto}
 .menu .cnt{color:var(--mut);margin-left:auto;padding-left:10px}
 tr[hidden]{display:none}
@@ -974,7 +1150,7 @@ def _wave_groups(rows):
                  f"<div class=gbar><button type=button class=gsel data-g={key} data-v=1>Select all</button>"
                  f"<button type=button class=gsel data-g={key} data-v=0>Clear</button></div>"
                  f"<div class=wrap><table class='sort povgrp nrsz' data-g={key}><thead><tr><th aria-label='In scope'></th>"
-                 "<th>Workload</th><th>Savings/mo</th><th>Risk</th><th>HPA</th><th>Note</th></tr></thead><tbody>")
+                 "<th>Workload</th><th>Savings/mo</th><th>Risk</th><th>HPA</th><th>Note</th><th>Exclude</th></tr></thead><tbody>")
         for r in rs:
             k = f"r{r['rank']}"
             notes = table_notes(r)
@@ -986,8 +1162,9 @@ def _wave_groups(rows):
                      f"<td class=num data-v='{r['pot']:.2f}'>{usd(r['pot'])}</td>"
                      f"<td data-v='{r['risk_sev']}'>{e(risk_text(r['risk'])) if r['risk_sev'] else '-'}</td>"
                      f"<td class=hpa>{e(hpa_short(r)).replace('_', '_<wbr>')}</td>"
-                     f"<td class=wnote>{e('; '.join(notes)) if notes else ''}</td></tr>"
-                     f"<tr class=nsdet data-for='{k}' hidden><td></td><td colspan=5>{e(_detail_text(r)).replace('_', '_<wbr>')}</td></tr>")
+                     f"<td class=wnote>{e('; '.join(notes)) if notes else ''}</td>"
+                     f"<td><input type=checkbox class=wlx value='{r['rank']}' aria-label='Exclude {e(r['name'])}'></td></tr>"
+                     f"<tr class=nsdet data-for='{k}' hidden><td></td><td colspan=6>{e(_detail_text(r)).replace('_', '_<wbr>')}</td></tr>")
         P.append("</tbody></table></div></details>")
     return "".join(P)
 
@@ -1050,6 +1227,8 @@ def render_pov_html(cfg, f):
     pv = f.get("pov") or {"rows": [], "top_n": cfg["pov_top_n"], "savings_weight": cfg["pov_savings_weight"], "pool_n": 0}
     rows = pv["rows"]
     cluster = f["name"]
+    from . import nodeauto
+    node = nodeauto.node_data(cfg, f)
     prepared = cfg["prepared"]
     sw = round(pv["savings_weight"] * 100)
     title = f"{cluster}: POV automation kickoff"
@@ -1085,7 +1264,9 @@ def render_pov_html(cfg, f):
                  "<button type=button id=genwl class=go>Generate workload CRDs</button><span id=scope class=mut></span></div>")
         P.append(f"<h2>Top {len(rows)} workloads by cost and resiliency</h2>"
                  "<p class=mut>Grouped by what automation can do now. Untick anything the customer does not want automated; "
-                 "only ticked rows of the selected controller types get a file, one per workload. Click a workload for its "
+                 "only ticked rows of the selected controller types get a file, one per workload. <b>Exclude</b> writes a Disabled "
+                 "workload config instead, which keeps the workload out of automation whatever its namespace or the cluster "
+                 "enables. Click a workload for its "
                  "details. Savings and resiliency spend are monthly run-rates and are never added together.</p>"
                  + _wave_legend(f, pv))
         P.append(_wave_groups(rows))
@@ -1093,20 +1274,26 @@ def render_pov_html(cfg, f):
         P.append(_hpa_section(f, pv, namespaces))
         P.append(_jvm_section(f, pv, namespaces))
         P.append(_cluster_crd_section(f, pv, namespaces))
+        P.append(nodeauto.render_section(cfg, f, node))
         # Its own top-level heading so it rolls up like every section and is never hidden inside
         # another one; hidden until something is generated, then opened.
         P.append("<h2 id=outtitle hidden>Generated CRDs</h2><div id=out hidden>"
-                 "<p class=mut>Each kind of config you generate gets its own section, with its own download. Sections appear as "
+                 "<p class=mut>Each kind of config you generate gets its own section, with its own download. A section with more than "
+                 "one file starts as <b>one consolidated file</b> (every document in apply order, notes kept); switch it to "
+                 "individual files with its toggle. <b>Download all</b> does the same across every section. Sections appear as "
                  "you generate them: pod automation (workload and namespace CRDs), HPA automation (reviewed here, applied as "
-                 "part of the pod automation files), and Karpenter or bin packing configs where this page offers them.</p>"
+                 "part of the pod automation files), and node automation (bin packing and Karpenter).</p>"
                  "<ol class=steps><li>Confirm the PerfectScale automation agent is installed on the cluster.</li>"
                  "<li>Apply the cluster prerequisite only if the cluster has no ClusterAutomationConfig yet.</li>"
                  "<li>Namespace files automate whole namespaces, each with its kept-out workloads disabled; workload files "
                  "automate only the ticked workloads, one file each. Using both: apply the namespace files first, then the "
                  "workload files, so a workload ticked in the table replaces its namespace exclusion.</li>"
                  "<li>Every <code>keepLimit: false</code> line carries a REVIEW comment: confirm no ResourceQuota, LimitRange or "
-                 "policy requires a CPU limit before applying.</li></ol>"
-                 "<div id=outgroups></div><p><button type=button id=zip>Download all (.zip)</button></p></div>")
+                 "policy requires a CPU limit before applying.</li>"
+                 "<li>Node automation: apply the cluster settings file, then the node group files. Bin packing starts "
+                 "in DryRun: read <code>kubectl get nodeautomationstatuses</code> before switching a group to Enabled.</li></ol>"
+                 "<div id=outgroups></div><p><button type=button id=zipone class=go>Download all as one file (.yaml)</button> "
+                 "<button type=button id=zip>Download all as individual files (.zip)</button></p></div>")
         P.append("<h2>CRD history</h2><p class=mut id=crdhelp>Saved CRD sets need this page opened with the launcher: "
                  "double-click <b>Open kickoff pages.command</b> in the tenant folder. Opened that way, every set generated "
                  "here is saved under crds/ in the tenant folder and kept for good, and this section lists the last three "
@@ -1117,11 +1304,13 @@ def render_pov_html(cfg, f):
     P.append("<p class=fn>Read-only: this page was generated from PerfectScale data and applies nothing to the cluster. The configs "
              "follow the cost-optimization profile of PerfectScale's published automation examples, with keepLimit set to false "
              "for review, and the hpa block of its HPA automation docs.</p></main>")
-    data = json.dumps(page_data(cluster, prepared, rows, namespaces), ensure_ascii=False).replace("</", "<\\/")
+    D = page_data(cluster, prepared, rows, namespaces)
+    D["node"] = node
+    data = json.dumps(D, ensure_ascii=False).replace("</", "<\\/")
     return (f"<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
             f"<title>{e(title)}</title><style>{CSS}\n{POV_CSS}</style></head><body>{''.join(P)}"
             f"<script type=application/json id=povdata>{data}</script>"
-            f"<script>{JS};{JS_RESIZE};{JS_NSROW};{JS_HPA};{JS_BUILD};{JS_BUILD_NS};{JS_ZIP};{JS_DIFF};{JS_UI};{JS_COLLAPSE};{JS_PRINT}</script></body></html>")
+            f"<script>{JS};{JS_RESIZE};{JS_NSROW};{JS_HPA};{JS_BUILD};{JS_BUILD_NS};{JS_MERGE};{nodeauto.JS_NODE};{JS_ZIP};{JS_DIFF};{js_ui()};{JS_COLLAPSE};{JS_PRINT}</script></body></html>")
 
 
 HELD_REASON = {"stateful": "stateful", "jvm": "JVM heap",
@@ -1140,6 +1329,10 @@ def _ns_section(pv, namespaces, in_table):
          "out is listed greyed with the reason, not selectable. Only namespaces that run one of the selected controller "
          f"types are shown. Ticked by default: the namespaces the ranked table touches with at least ${AUTOMATION_MIN_USD}/mo "
          "of waste to act on.</p>"
+         "<p class=mut><b>Exclude:</b> writes a Disabled NamespaceAutomationConfig, which keeps the namespace out of "
+         "automation whatever the cluster config enables. Any listed namespace can be excluded, platform-managed ones "
+         "included (kube-system on GKE is the usual case). A workload config in an excluded namespace still takes "
+         "precedence, so the page warns when one is ticked in the ranked table.</p>"
          "<p class=mut><b>HPA automation:</b> ticked for every namespace with workloads whose HPA scales on pod CPU or "
          "memory. Its file then also carries the hpa block, set in the HPA automation section below. Untick it to leave a "
          "namespace's HPAs alone.</p>"
@@ -1148,7 +1341,7 @@ def _ns_section(pv, namespaces, in_table):
          "<button type=button id=genns class=go>Generate namespace CRDs</button><span id=nsscope class=mut></span></div>"
          "<div class=wrap><table id=povns class=sort><thead><tr><th>In scope</th><th>Namespace</th><th>Workloads covered</th>"
          "<th>Controller types enabled</th><th>Potential savings</th><th>At High or Critical risk</th><th>Kept out</th>"
-         "<th>Ticked in ranked table</th><th>HPA automation</th></tr></thead><tbody>"]
+         "<th>Ticked in ranked table</th><th>HPA automation</th><th>Exclude</th></tr></thead><tbody>"]
 
     def hpa_cell(n, k):
         nh = (n.get("hpa") or {}).get("n", 0)
@@ -1156,12 +1349,13 @@ def _ns_section(pv, namespaces, in_table):
             return "<td>-</td>"
         return (f"<td><label class=hpalb><input type=checkbox class=hpaon value='{k}' checked "
                 f"aria-label='HPA automation for {k}'> {plural(nh, 'workload')}</label></td>")
+    xcell = lambda k: f"<td><input type=checkbox class=nsx value='{k}' aria-label='Exclude {k}'></td>"  # noqa: E731
     for n in namespaces:
         k = e(n["ns"])
         if n["managed"]:
             P.append(f"<tr class=mgd data-managed=1 data-types='{e(','.join(n['types']))}' data-n='{k}'><td><input type=checkbox class=nsck value='{k}' disabled "
                      f"aria-label='{k} (platform-managed, not selectable)'></td><td>{k}</td><td>-</td>"
-                     "<td>Platform-managed: not automated</td><td>-</td><td>-</td><td>-</td><td>-</td><td>-</td></tr>")
+                     f"<td>Platform-managed: not automated</td><td>-</td><td>-</td><td>-</td><td>-</td><td>-</td>{xcell(k)}</tr>")
             continue
         if n.get("held"):
             nex = len(n["excl"])
@@ -1171,7 +1365,7 @@ def _ns_section(pv, namespaces, in_table):
             P.append(f"<tr class=mgd data-managed=1 data-types='{e(','.join(n['types']))}' data-n='{k}'><td><input type=checkbox class=nsck value='{k}' disabled "
                      f"aria-label='{k} (every workload kept out, not selectable)'></td><td>{k}</td><td class=num data-v='0'>0</td>"
                      f"<td>Held: {e(why)} on every workload</td><td class=num data-v='{n['held_pot']:.2f}'>{usd(n['held_pot'])}/mo on hold</td>"
-                     f"<td>-</td><td class=num data-v='{nex}'>{nex}</td><td class=num>-</td><td>-</td></tr>")
+                     f"<td>-</td><td class=num data-v='{nex}'>{nex}</td><td class=num>-</td><td>-</td>{xcell(k)}</tr>")
             continue
         w = sum(t["n"] for t in n["auto"].values()); r = sum(t["risk"] for t in n["auto"].values())
         tick = n["ns"] in in_table and sum(t.get("waste", 0.0) for t in n["auto"].values()) >= AUTOMATION_MIN_USD
@@ -1179,7 +1373,7 @@ def _ns_section(pv, namespaces, in_table):
                  f"aria-label='Include {k}'></td><td>{k}</td>"
                  f"<td class=num data-v='{w}'>{w}</td><td>{e(', '.join(t for t in POV_CR_TYPES if t in n['auto']))}</td>"
                  f"<td class=num data-v='{n['pot']:.2f}'>{usd(n['pot'])}/mo</td><td class=num data-v='{r}'>{r or '-'}</td>"
-                 f"<td class=num data-v='{len(n['excl'])}'>{len(n['excl']) or '-'}</td><td class=num>-</td>{hpa_cell(n, k)}</tr>")
+                 f"<td class=num data-v='{len(n['excl'])}'>{len(n['excl']) or '-'}</td><td class=num>-</td>{hpa_cell(n, k)}{xcell(k)}</tr>")
     P.append("</tbody></table></div>")
     if pv.get("ns_nothing_to_automate"):
         P.append(f"<p class=fn>{plural(pv['ns_nothing_to_automate'], 'other namespace')} not listed: everything in them is "

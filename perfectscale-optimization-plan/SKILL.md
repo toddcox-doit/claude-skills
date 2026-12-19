@@ -349,9 +349,43 @@ the top-50 ones), each
 holding its `NamespaceAutomationConfig` plus a `Disabled` workload config for
 every held-out, stateful or JVM workload in it. Every config uses the
 cost-optimization profile of PerfectScale's published examples, with CPU
-`keepLimit: false` and a REVIEW comment on that line. The page applies nothing.
-See `references/pov-kickoff.md` for the ranking, the CR shape and how to walk a
-customer through it.
+`keepLimit: false` and a REVIEW comment on that line. A third button,
+**Generate node automation CRDs**, writes PerfectScale bin packing and (where the
+cluster runs Karpenter) Karpenter automation as one set: the one-per-cluster
+`ClusterNodeGroupAutomationConfig` with the shared safety settings and both
+features Disabled at cluster scope, plus a `NodeGroupAutomationConfig` per ticked
+node group (bin packing in DryRun; Karpenter automation with only the
+restrictions ticked). The node table shows each long-lived group's idle, the
+unevictable pods that block its drain and PerfectScale's node recommendations,
+and pre-ticks from them; prerequisites (agent v1.0.77 for bin packing; agent
+v1.0.84, exporter v1.1.31 and karpenter.sh/v1 for Karpenter) gate each half and
+start ticked when the cluster snapshot confirms them.
+
+Every CR table (ranked workloads, namespaces, node groups) has an **Exclude**
+column. An exclusion writes a `Disabled` config at the same object name an
+enabling config would use, so the two replace rather than compete:
+`WorkloadAutomationConfig` (beats namespace and cluster settings),
+`NamespaceAutomationConfig` with `spec.automation.operational.automationMode:
+Disabled` (beats the cluster; any listed namespace, kube-system included), and
+`NodeGroupAutomationConfig` with bin packing (and Karpenter) `Disabled`. Include
+and Exclude are exclusive per row; the page warns when an excluded namespace holds
+a workload ticked for its own config, since that config wins.
+
+**One consolidated file by default.** Any generated set with more than one file
+starts as one merged YAML (`<cluster>-workload|namespace|node-automation-crds.yaml`):
+every document in apply order, each keeping its notes, the shared cluster
+prerequisite once, and a document dropped when a later one configures the same
+object (what applying the files in order would leave). A toggle per set switches
+to individual files; **Download all** offers one file across every set (default)
+or a zip. The page applies nothing. See `references/pov-kickoff.md` for the
+ranking, the CR shape and how to walk a customer through it.
+
+**Whenever anyone asks for automation CRs** (on the page or in chat, for any
+automation: pod, HPA, bin packing, Karpenter, exclusions), offer them as one
+consolidated multi-document file by default when there would be more than one CR,
+and keep individual files as the alternative they can choose. Build the merge the
+same way: cluster-scoped prerequisites first, then namespaces, then workloads and
+node groups, one `---` per document, no duplicate objects.
 
 The separate perfectscale-executive-1pager skill was retired on 2026-10-21 and
 now lives in `~/.claude/skills-archive`; this skill's executive summary replaces it.

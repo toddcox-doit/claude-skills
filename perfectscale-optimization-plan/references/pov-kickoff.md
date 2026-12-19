@@ -117,19 +117,129 @@ A run without a digest behaves exactly as before.
 ### Generated output, one rollup per CRD type
 
 Generated files land in **Generated CRDs**, one collapsible group per type:
-pod automation workload CRDs, pod automation namespace CRDs, and HPA automation.
-Karpenter and bin packing have slots (`KINDS` in the page script) for when the
-page generates them. Each pod group keeps its own files, zip download and "out of
-date" flag, so generating one never replaces the other. The HPA group is
+pod automation workload CRDs, pod automation namespace CRDs, HPA automation, and
+node automation (bin packing and Karpenter). Each generating group keeps its own
+files, zip download and "out of date" flag, so generating one never replaces
+another. The HPA group is
 review-only: it lists the files that carry the `hpa` block and shows just that
 block, because the block is applied as part of those pod automation files. It is
-out of date whenever its source groups are. **Download all** zips every group's
-files, with the shared cluster prerequisite included once.
+out of date whenever its source groups are.
+
+**One consolidated file is the default.** A group with more than one file shows a
+single merged YAML first (`<cluster>-workload-automation-crds.yaml`,
+`-namespace-`, `-node-`), with a toggle to individual files. **Download all**
+offers one file across every group (`<cluster>-all-automation-crds.yaml`,
+default) or a zip of the individual files. `pov.merge_files()` and the page's
+`psMerge()` (byte-for-byte equal, tested) build it:
+
+- files in apply order: namespaces, then workloads, then node automation; within a
+  set, the order the builder wrote them (cluster prerequisite first);
+- a file seen before (by name: the cluster prerequisite every pod set carries) is
+  skipped;
+- a document configuring the same object (kind, namespace, name) as a later one is
+  dropped, which is what applying the files in order would leave; the header
+  counts it (`# Replaced: N`). The usual case: a namespace file keeps a workload out
+  with a Disabled config and the workload table ticks it;
+- each file's header comments move under the `---` of its first kept document, so
+  every document keeps its notes. The merged header states the document and file
+  counts and the apply command.
+
+CRD history still stores the individual files (diffs stay per object); each saved
+set has a **Download (one file)** button as well as the zip.
+
+### Explicit exclusions (every CR table)
+
+The ranked workload table, the namespace table and the node group table each end
+with an **Exclude** column. Include and Exclude are exclusive on a row (ticking one
+clears the other). What an exclusion writes, per PerfectScale's docs ("Excluding a
+namespace or workload from the Automation with CRD", "Disable automation with CRD",
+bin-packing automation):
+
+| Level | Object | Spec | Precedence |
+|---|---|---|---|
+| Workload | `WorkloadAutomationConfig`, same `metadata.name` as the enabling config (`<kind>-<name>`) | `targetRef` + `automation.operational.automationMode: "Disabled"` | beats namespace and cluster settings |
+| Namespace | `NamespaceAutomationConfig` `namespace-automation-config` in that namespace | `automation.operational.automationMode: "Disabled"` | beats the cluster; a workload config inside it still wins |
+| Node group | `NodeGroupAutomationConfig` for the group | `binpacking.operational.automationMode: Disabled` (+ `karpenter` Disabled on a NodePool) | beats the cluster settings |
+
+Each exclusion is its own file at the same path an enabling file would take, with
+a header saying what it does and that deleting it hands the object back to the
+wider settings. Any listed namespace can be excluded, platform-managed and fully
+kept-out ones included (excluding kube-system is the documented GKE case). Node
+group exclusions need no prerequisite. The namespace scope line warns when an
+excluded namespace holds workloads ticked in the ranked table: their workload
+configs override the exclusion.
+
+Not generated here, for a customer who asks: excluding workloads by label
+(`workloadLabelSelectors` with `allowAutomation: false` in a cluster or namespace
+config) and keeping namespaces away from the agent entirely (Helm
+`settings.excludedNamespaces`, which also stops the admission webhook).
+
+### Node automation: bin packing and Karpenter (`psplan/nodeauto.py`)
+
+Right-sizing frees pod requests; the bill falls only when nodes leave. This
+section turns the node findings into PerfectScale's node automation resources
+(psc-autoscaler chart v1.0.89). Bin packing and Karpenter automation live in the
+same two CRDs, and each allows only one object per cluster or per node group, so
+they are generated as one set:
+
+- `<cluster>-cluster-nodegroup-automation-config.yaml`: the one
+  `ClusterNodeGroupAutomationConfig` (name `cluster-nodegroup-automation`). It
+  holds the kill switches and the bin-packing safety settings every node group
+  inherits (a group cannot lift a block set here). Bin packing is `Disabled` at
+  this scope, and so is Karpenter automation (PerfectScale's "selected NodePools
+  only" setup), so nothing drains or changes outside the groups with a file.
+  If the cluster already has one, merge rather than apply over it.
+- `nodegroups/<group>-nodegroup-automation-config.yaml`: one
+  `NodeGroupAutomationConfig` per ticked long-lived node group. `targetRef.kind`
+  is `NodePool` on Karpenter and `NodeGroup` otherwise, and `targetRef.name` is
+  the Node Group column of PerfectScale's Node group view. Bin packing runs in
+  `DryRun` by default (read `kubectl get nodeautomationstatuses`, then switch
+  to `Enabled`); on Karpenter it sets `binpacking.karpenter.doNotDisruptFor`
+  (default `30m`, PerfectScale's example), which marks a node do-not-disrupt
+  while PerfectScale drains it. A ticked NodePool also gets
+  `karpenter.operational.automationMode: Enabled` with the four documented
+  restrictions spelled out (disruptionBudgets, consolidationPolicy,
+  instanceFamilies, instanceGenerations), only the ticked ones `true`; a
+  NodePool's restrictions replace the cluster's. Instance family and generation
+  stay off away from AWS (they need an EC2NodeClass).
+
+**What drives the defaults.** The node table lists every long-lived node group
+with its autoscaler, machine, nodes (min/avg/max), idle $/mo and share, the
+InfraFit unevictable pods blocking its drain (`unevictable.by_pool`), and
+PerfectScale's node recommendation (instance type, or the Karpenter NodePool
+diff with the restriction it needs). Bin packing is pre-ticked on groups with
+at least `pool_idle_min_usd` of idle on Karpenter or the cluster autoscaler,
+GPU groups left to the user; other autoscalers are detection only and cannot be
+ticked. Karpenter automation is pre-ticked on NodePools with that much idle or
+with a recommendation a restriction lets PerfectScale apply.
+
+**Safety defaults (conservative POV choices).** Block kube-system, GPU and
+emptyDir pods (PerfectScale's default: off); `evictBarePods: false`
+(PerfectScale's default `true` deletes ownerless pods for good); skip nodes
+whose pods carry `karpenter.sh/do-not-disrupt: "true"` or
+`cluster-autoscaler.kubernetes.io/safe-to-evict: "false"`; never drain
+control-plane nodes; PDB override off; hostPath and running-Job nodes skipped;
+groups at minimum size skipped (cluster autoscaler). Protected pods and
+excluded nodes take `key=value` labels, validated in the page.
+
+**Prerequisites gate each half.** Bin packing needs automation agent v1.0.77+;
+Karpenter automation needs agent v1.0.84+, exporter v1.1.31+ and
+`karpenter.sh/v1` NodePools. Boxes start ticked when the cluster snapshot
+confirms the versions; until a half's boxes are ticked it is left out of the
+files. After Karpenter automation, PerfectScale owns the automated NodePool
+fields: a GitOps tool needs ignoreDifferences on `/spec/disruption/budgets`,
+`/spec/disruption/consolidationPolicy` and `/spec/template/spec/requirements`.
+
+`node_bundle()` and the page's `psNode()` assemble the same Python-rendered
+pieces; `tests/test_nodeauto.py` compares them byte-for-byte, checks every
+document against the CRD field tree (`nodeauto.SCHEMA`, transcribed from the
+chart; re-derive it on a chart upgrade) and runs yamllint. verify.py checks the
+page's defaults on every run.
 
 ### CRD history (version control for the configs handed to customers)
 
 With the page opened through `kickoff.py` (the double-click launcher), each
-generated workload or namespace set is saved by `psplan/crdstore.py` under
+generated workload, namespace or node automation set is saved by `psplan/crdstore.py` under
 `crds/<cluster>/<YYYYMMDD-HHMMSS>-<kind>/`, append-only: the files plus a manifest
 with the plan version, selections, sha256 per file, the objects it creates, the
 changes against the previous set of the same kind, and the handed-to-customer
